@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpLeft,
+  Backpack,
   Box,
   Camera,
+  ChevronDown,
   ChevronRight,
   Cpu,
   FastForward,
@@ -17,15 +19,17 @@ import {
   RotateCw,
   Share2,
   SkipForward,
+  SlidersHorizontal,
   Trash2,
   Undo2,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import initWasm, { WasmWorkbench } from './wasm/redstone_wasm';
 import { redstoneAudio } from './audio';
 import { BLOCK_PALETTE, nextFacing } from './palette';
-import { SceneCanvas, type EncapStage } from './SceneCanvas';
+import { SceneCanvas, type EncapStage, type FeedbackBatch } from './SceneCanvas';
 import { decodeShareCode } from './share';
 import {
   autoDiscoverPorts,
@@ -39,28 +43,188 @@ import {
   type EncapsulatePortDraft,
 } from './components/EncapsulateModal';
 import {
-  BUILTIN_CHIP_META,
   ChipLibraryDrawer,
   formatChipPinsCompact,
   getChipShortName,
 } from './components/ChipLibraryDrawer';
 import { ShareModal } from './components/ShareModal';
+import { getWorldIconUrl, WorldPickerModal } from './components/WorldPickerModal';
+import { drawChipIcon, getBlockIconUrl } from './voxelIcons';
 import {
   blockKindName,
+  type BlockState,
+  type FeedbackKind,
   type HorizontalDir,
   type InteractionMode,
   type PresetInfo,
+  type ScopedDelta,
   type SelectedPlacement,
   type StepPayload,
   type ViewState,
 } from './types';
 
-const SPEED_OPTIONS = [
-  { label: '5 TPS', tps: 5 },
-  { label: '20 TPS', tps: 20 },
-  { label: '60 TPS', tps: 60 },
-  { label: '200 TPS', tps: 200 },
+const SPEED_STEPS = [
+  { label: '0.25×', tps: 5, hint: '5 TPS · 慢速细看' },
+  { label: '1×', tps: 20, hint: '20 TPS · 原版标准' },
+  { label: '3×', tps: 60, hint: '60 TPS · 高速挑战' },
+  { label: '10×', tps: 200, hint: '200 TPS · 极速演算' },
 ];
+
+const NOTE_NAMES = [
+  'F#3', 'G3', 'G#3', 'A3', 'A#3', 'B3',
+  'C4', 'C#4', 'D4', 'D#4', 'E4', 'F4',
+  'F#4', 'G4', 'G#4', 'A4', 'A#4', 'B4',
+  'C5', 'C#5', 'D5', 'D#5', 'E5', 'F5', 'F#5',
+];
+
+const ITEM_CN: Record<string, string> = {
+  diamond: '钻石',
+  gold_ingot: '金锭',
+  cobblestone: '圆石',
+  stone: '石头',
+  emerald: '绿宝石',
+};
+
+const DIR_CN: Record<string, string> = {
+  North: '北',
+  East: '东',
+  South: '南',
+  West: '西',
+  Up: '顶',
+  Down: '底',
+};
+
+function describeBlock(state: BlockState): {
+  title: string;
+  badge?: string;
+  power?: number;
+  isInteractive: boolean;
+} {
+  if (typeof state === 'string') {
+    const map: Record<string, string> = {
+      Solid: '石灰石方块',
+      Glass: '玻璃',
+      Obsidian: '黑曜石',
+      Slime: '粘液块',
+      Honey: '蜂蜜块',
+      RedstoneBlock: '红石块',
+    };
+    return {
+      title: map[state] ?? state,
+      power: state === 'RedstoneBlock' ? 15 : undefined,
+      isInteractive: state === 'RedstoneBlock',
+    };
+  }
+  if ('RedstoneWire' in state) {
+    return { title: '红石粉', power: state.RedstoneWire.power, isInteractive: true };
+  }
+  if ('Repeater' in state) {
+    const { delay, powered, locked } = state.Repeater;
+    return {
+      title: '红石中继器',
+      badge: `${delay} 档${locked ? ' · 已锁存' : ''}`,
+      power: powered ? 15 : 0,
+      isInteractive: true,
+    };
+  }
+  if ('Comparator' in state) {
+    const { mode, output } = state.Comparator;
+    return {
+      title: '红石比较器',
+      badge: mode === 'Subtract' ? '减法模式' : '比较模式',
+      power: output,
+      isInteractive: true,
+    };
+  }
+  if ('RedstoneTorch' in state) {
+    return {
+      title: '红石火把',
+      badge: state.RedstoneTorch.lit ? '点亮' : '熄灭',
+      power: state.RedstoneTorch.lit ? 15 : 0,
+      isInteractive: true,
+    };
+  }
+  if ('RedstoneLamp' in state) {
+    return {
+      title: '红石灯',
+      badge: state.RedstoneLamp.lit ? '点亮' : '熄灭',
+      power: state.RedstoneLamp.lit ? 15 : 0,
+      isInteractive: true,
+    };
+  }
+  if ('CopperBulb' in state) {
+    return {
+      title: '铜灯',
+      badge: state.CopperBulb.lit ? '亮灯锁存' : '熄灭',
+      power: state.CopperBulb.lit ? 15 : 0,
+      isInteractive: true,
+    };
+  }
+  if ('NoteBlock' in state) {
+    const n = state.NoteBlock.note;
+    return {
+      title: '音符盒',
+      badge: `${NOTE_NAMES[n] ?? `#${n}`} · 点击调音`,
+      isInteractive: true,
+    };
+  }
+  if ('Lever' in state) {
+    return {
+      title: '拉杆',
+      badge: state.Lever.powered ? '已开启' : '已关闭',
+      power: state.Lever.powered ? 15 : 0,
+      isInteractive: true,
+    };
+  }
+  if ('Button' in state) {
+    return {
+      title: state.Button.kind === 'Wood' ? '木质按钮' : '石头按钮',
+      badge: state.Button.powered ? '按下中' : '待触发',
+      power: state.Button.powered ? 15 : 0,
+      isInteractive: true,
+    };
+  }
+  if ('PressurePlate' in state) {
+    return { title: '压力板', power: state.PressurePlate.power, isInteractive: true };
+  }
+  if ('Observer' in state) {
+    return {
+      title: '侦测器',
+      badge: `朝${DIR_CN[state.Observer.facing] ?? state.Observer.facing}`,
+      power: state.Observer.powered ? 15 : 0,
+      isInteractive: true,
+    };
+  }
+  if ('Piston' in state) {
+    return {
+      title: state.Piston.sticky ? '粘性活塞' : '普通活塞',
+      badge: state.Piston.extended ? '已推出' : '缩回',
+      isInteractive: true,
+    };
+  }
+  if ('Chest' in state) return { title: '储物箱', isInteractive: true };
+  if ('Barrel' in state) return { title: '木桶', isInteractive: true };
+  if ('Hopper' in state) {
+    return {
+      title: '漏斗',
+      badge: state.Hopper.enabled ? `朝${DIR_CN[state.Hopper.facing] ?? ''}` : '已锁止',
+      isInteractive: true,
+    };
+  }
+  if ('Dropper' in state) return { title: '投掷器', isInteractive: true };
+  if ('Target' in state) return { title: '目标方块', power: state.Target.power, isInteractive: true };
+  if ('RedstonePort' in state) {
+    return {
+      title: `芯片红石接口 #${state.RedstonePort.port_id}`,
+      power: state.RedstonePort.power,
+      isInteractive: true,
+    };
+  }
+  if ('ItemPort' in state) {
+    return { title: `芯片物品接口 #${state.ItemPort.port_id}`, isInteractive: true };
+  }
+  return { title: blockKindName(state), isInteractive: false };
+}
 
 export const App: React.FC = () => {
   const wbRef = useRef<WasmWorkbench | null>(null);
@@ -68,12 +232,14 @@ export const App: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [presets, setPresets] = useState<PresetInfo[]>([]);
-  const [activePreset, setActivePreset] = useState('adder8');
+  const [activePreset, setActivePreset] = useState('arcade_cyclone');
   const [path, setPath] = useState<number[]>([]);
   const [viewState, setViewState] = useState<ViewState | null>(null);
 
   const [running, setRunning] = useState(true);
-  const [tps, setTps] = useState(20);
+  const [speedIdx, setSpeedIdx] = useState(1); // 默认 1× (20 TPS)
+  const tps = SPEED_STEPS[speedIdx].tps;
+
   const [mode, setMode] = useState<InteractionMode>('interact');
   const [placement, setPlacement] = useState<SelectedPlacement>({
     kind: 'block',
@@ -90,6 +256,13 @@ export const App: React.FC = () => {
   const [cameraResetNonce, setCameraResetNonce] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
+  const [feedbackBatch, setFeedbackBatch] = useState<FeedbackBatch | null>(null);
+  const [drillRequest, setDrillRequest] = useState<{ nonce: number; chipId: number } | null>(null);
+  const [lastPlacedEvent, setLastPlacedEvent] = useState<{
+    nonce: number;
+    pos: [number, number, number];
+  } | null>(null);
+
   const [encapStage, setEncapStage] = useState<EncapStage>('idle');
   const [encapSessionNonce, setEncapSessionNonce] = useState(0);
   const [encapsulateError, setEncapsulateError] = useState<string | null>(null);
@@ -97,6 +270,9 @@ export const App: React.FC = () => {
   const [encapPorts, setEncapPorts] = useState<EncapsulatePortDraft[]>([]);
   const [encapShellSize, setEncapShellSize] = useState<[number, number, number]>([1, 1, 1]);
   const [highlightedPortIdx, setHighlightedPortIdx] = useState<number | null>(null);
+
+  const [showWorldPicker, setShowWorldPicker] = useState(false);
+  const [showToolbox, setShowToolbox] = useState(false);
   const [shareModal, setShareModal] = useState<{ open: boolean; moduleId: string | null }>({
     open: false,
     moduleId: null,
@@ -107,12 +283,34 @@ export const App: React.FC = () => {
 
   const pathRef = useRef<number[]>(path);
   pathRef.current = path;
+  const vfxNonceRef = useRef(0);
 
   const flashToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur));
     }, 2400);
+  }, []);
+
+  const forwardFeedback = useCallback((deltas: ScopedDelta[]) => {
+    if (deltas.length === 0) return;
+    const curPath = pathRef.current;
+    const events: Array<{ pos: [number, number, number]; kind: FeedbackKind }> = [];
+    for (const d of deltas) {
+      if (
+        d.path.length === curPath.length &&
+        d.path.every((v, i) => v === curPath[i]) &&
+        'Feedback' in d.event &&
+        d.event.Feedback
+      ) {
+        const fb = d.event.Feedback as { pos: [number, number, number]; kind: FeedbackKind };
+        events.push({ pos: fb.pos, kind: fb.kind });
+      }
+    }
+    if (events.length > 0) {
+      vfxNonceRef.current += 1;
+      setFeedbackBatch({ nonce: vfxNonceRef.current, events });
+    }
   }, []);
 
   const refreshView = useCallback((targetPath?: number[]) => {
@@ -143,7 +341,6 @@ export const App: React.FC = () => {
       try {
         wbRef.current?.free();
         const wb = new WasmWorkbench(presetId);
-        // 8 位加法器预跑至初始稳态，开屏即看到 13 + 29 = 42 点亮
         if (presetId === 'adder8') {
           wb.run_until_stable(80);
         } else if (presetId === 'chip_lab') {
@@ -158,18 +355,20 @@ export const App: React.FC = () => {
         setSavedSnapshot(null);
         setShowChipLibrary(false);
         setShowAllBlocks(false);
+        setShowToolbox(false);
+        setMode('interact');
         exitEncapsulation();
         const view = JSON.parse(wb.get_view_state('[]')) as ViewState;
         setViewState(view);
         setCameraResetNonce((n) => n + 1);
       } catch (err) {
-        flashToast(`载入预设失败: ${String(err)}`);
+        flashToast(`载入世界失败: ${String(err)}`);
       }
     },
     [flashToast, exitEncapsulation],
   );
 
-  // 初始化 Rust WASM 内核，并支持从 URL `#bp=RSP1:...` 直达打开分享蓝图
+  // 初始化 Rust WASM 内核：默认直入「红石抓拍街机」，同时支持 URL `#bp=RSP1:...` 直达
   useEffect(() => {
     let alive = true;
     const boot = async () => {
@@ -190,16 +389,15 @@ export const App: React.FC = () => {
               setViewState(JSON.parse(wb.get_view_state('[]')) as ViewState);
               setReady(true);
               setCameraResetNonce((n) => n + 1);
-              flashToast('已从分享链接自动载入红石蓝图');
+              flashToast('已从分享链接自动载入蓝图');
               return;
             }
           } catch {
-            // 链接损坏时回退至默认预设
+            // 链接损坏时回退至默认世界
           }
         }
 
-        const wb = new WasmWorkbench('adder8');
-        wb.run_until_stable(80);
+        const wb = new WasmWorkbench('arcade_cyclone');
         wbRef.current = wb;
         setViewState(JSON.parse(wb.get_view_state('[]')) as ViewState);
         setReady(true);
@@ -238,8 +436,8 @@ export const App: React.FC = () => {
       const payload = JSON.parse(wb.step(steps)) as StepPayload;
       if (payload.deltas.length > 0) {
         redstoneAudio.playDeltas(payload.deltas);
+        forwardFeedback(payload.deltas);
       }
-      // 仅在非休眠或本帧产生变化时同步渲染状态，保证稳态零多余 React 渲染
       if (!payload.quiescent || payload.deltas.length > 0) {
         refreshView();
       }
@@ -247,21 +445,22 @@ export const App: React.FC = () => {
 
     raf = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(raf);
-  }, [ready, running, tps, refreshView]);
+  }, [ready, running, tps, refreshView, forwardFeedback]);
 
-  // 快捷键支持：R 旋转、F 镜像、Space 暂停/运行、Ctrl+Z/Y 撤销重做、1-9 快捷栏、Esc 返回上层
+  // 快捷键支持
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        if (e.shiftKey) {
-          handleRedo();
-        } else {
-          handleUndo();
-        }
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
@@ -278,7 +477,13 @@ export const App: React.FC = () => {
       } else if (e.key.toLowerCase() === 'f') {
         setChipMirrorX((m) => !m);
       } else if (e.key === 'Escape') {
-        if (encapStage !== 'idle') {
+        if (showWorldPicker) {
+          setShowWorldPicker(false);
+        } else if (showChipLibrary || showAllBlocks || showToolbox) {
+          setShowChipLibrary(false);
+          setShowAllBlocks(false);
+          setShowToolbox(false);
+        } else if (encapStage !== 'idle') {
           exitEncapsulation();
         } else if (pathRef.current.length > 0) {
           navigateToPath(pathRef.current.slice(0, -1));
@@ -286,11 +491,13 @@ export const App: React.FC = () => {
           setSelectedPos(null);
           setSelectedChipId(null);
         }
-      } else if (encapStage === 'idle' && e.key >= '1' && e.key <= '9') {
+      } else if (encapStage === 'idle' && e.key >= '1' && e.key <= '8') {
         const idx = Number(e.key) - 1;
         if (BLOCK_PALETTE[idx]) {
           setPlacement({ kind: 'block', item: BLOCK_PALETTE[idx] });
           setMode('build');
+          setShowAllBlocks(false);
+          setShowChipLibrary(false);
         }
       }
     };
@@ -308,6 +515,7 @@ export const App: React.FC = () => {
         setSelectedPos(null);
         setSelectedChipId(null);
         setMaxLayerY(null);
+        setShowToolbox(false);
         exitEncapsulation();
         refreshView(nextPath);
         setCameraResetNonce((n) => n + 1);
@@ -323,20 +531,26 @@ export const App: React.FC = () => {
       const chip = viewState?.chips.find((c) => c.id === chipId);
       if (!chip) return;
       if (chip.is_native) {
-        flashToast(`「${chip.label}」是原生行为芯片，无 3D 内部子世界`);
+        flashToast(`「${chip.label}」为原生行为芯片，无 3D 内部电路`);
         return;
       }
       navigateToPath([...pathRef.current, chipId]);
-      flashToast(`已钻入芯片「${chip.label}」内部 3D 子世界`);
+      flashToast(`已进入芯片「${chip.label}」内部电路`);
     },
     [viewState, navigateToPath, flashToast],
   );
+
+  const triggerAnimatedDrill = useCallback((chipId: number) => {
+    vfxNonceRef.current += 1;
+    setDrillRequest({ nonce: vfxNonceRef.current, chipId });
+  }, []);
 
   const handleStepOnce = () => {
     const wb = wbRef.current;
     if (!wb) return;
     const payload = JSON.parse(wb.step(1)) as StepPayload;
     redstoneAudio.playDeltas(payload.deltas);
+    forwardFeedback(payload.deltas);
     refreshView();
   };
 
@@ -345,8 +559,9 @@ export const App: React.FC = () => {
     if (!wb) return;
     const payload = JSON.parse(wb.run_until_stable(200)) as StepPayload;
     redstoneAudio.playDeltas(payload.deltas);
+    forwardFeedback(payload.deltas);
     refreshView();
-    flashToast(payload.quiescent ? `已于第 ${payload.tick} 刻进入稳态` : '达到 200 刻步进上限（电路仍在震荡）');
+    flashToast(payload.quiescent ? `已于第 ${payload.tick} 刻进入稳态` : '电路仍在持续震荡中');
   };
 
   const handleReset = () => {
@@ -355,7 +570,7 @@ export const App: React.FC = () => {
     try {
       const json = wb.reset();
       setViewState(JSON.parse(json) as ViewState);
-      flashToast('已重置为蓝图初始状态');
+      flashToast('已重置当前世界到初始状态');
     } catch (err) {
       flashToast(`重置失败: ${String(err)}`);
     }
@@ -392,12 +607,13 @@ export const App: React.FC = () => {
           wb.interact_at(JSON.stringify(pathRef.current), pos[0], pos[1], pos[2]),
         ) as StepPayload;
         redstoneAudio.playDeltas(res.deltas);
+        forwardFeedback(res.deltas);
         refreshView();
       } catch (err) {
         flashToast(String(err));
       }
     },
-    [refreshView, flashToast],
+    [refreshView, flashToast, forwardFeedback],
   );
 
   const handleBlockPlace = useCallback(
@@ -407,7 +623,7 @@ export const App: React.FC = () => {
       try {
         if (placement.kind === 'chip') {
           if (pathRef.current.length > 0) {
-            flashToast('请先返回顶层工作台再摆放新的封装芯片');
+            flashToast('请先返回顶层工坊再摆放新的封装芯片');
             return;
           }
           const json = wb.place_chip(
@@ -432,8 +648,10 @@ export const App: React.FC = () => {
           redstoneAudio.playPlace();
           refreshView();
         }
+        vfxNonceRef.current += 1;
+        setLastPlacedEvent({ nonce: vfxNonceRef.current, pos });
       } catch (err) {
-        flashToast(`放置失败: ${String(err)}`);
+        flashToast(`摆放失败: ${String(err)}`);
       }
     },
     [placement, facing, chipRotation, chipMirrorX, refreshView, flashToast],
@@ -479,6 +697,7 @@ export const App: React.FC = () => {
     setSelectedChipId(null);
     setShowAllBlocks(false);
     setShowChipLibrary(false);
+    setShowToolbox(false);
     setEncapBox(null);
     setEncapPorts([]);
     setEncapShellSize([1, 1, 1]);
@@ -486,7 +705,7 @@ export const App: React.FC = () => {
     setEncapsulateError(null);
     setEncapSessionNonce((n) => n + 1);
     setEncapStage('selecting');
-    flashToast('按住左键在 3D 场景中拖拽框选电路，右键可旋转镜头');
+    flashToast('按住左键在 3D 场景拖拽框选电路，右键可旋转镜头');
   };
 
   const handleProceedToPorts = useCallback(() => {
@@ -502,7 +721,7 @@ export const App: React.FC = () => {
       setEncapShellSize(discovered.shellSize);
       setEncapPorts(discovered.ports);
       if (discovered.ports.length > 0) {
-        flashToast(`已自动识别 ${discovered.ports.length} 个候选引脚，也可继续左键点击 3D 方块增删`);
+        flashToast(`已自动识别 ${discovered.ports.length} 个候选引脚，点击 3D 方块可增删`);
       } else {
         flashToast('直接左键点击 3D 铜框内的方块添加芯片引脚');
       }
@@ -576,7 +795,7 @@ export const App: React.FC = () => {
         setMode('build');
       }
       exitEncapsulation();
-      flashToast(`模块「${payload.name}」封装成功，已自动选中，左键即可在场景中摆放`);
+      flashToast(`芯片「${payload.name}」封装完成，已加入芯片背包`);
     } catch (err) {
       setEncapsulateError(String(err));
     }
@@ -588,7 +807,7 @@ export const App: React.FC = () => {
     [],
   );
 
-  // 8 位加法器实时二进制数值读数器（仅在 adder8 顶层显示，强化可玩反馈）
+  // 各互动作品实时读数
   const adderReadout = useMemo(() => {
     if (activePreset !== 'adder8' || path.length > 0 || !viewState) return null;
     const map = new Map(viewState.blocks.map((b) => [b.pos.join(','), b.state]));
@@ -611,7 +830,6 @@ export const App: React.FC = () => {
     return { a, b, sum };
   }, [activePreset, path.length, viewState]);
 
-  // 标准芯片实验台 4 位二进制计数器实时读数
   const chipLabCounter = useMemo(() => {
     if (activePreset !== 'chip_lab' || path.length > 0 || !viewState) return null;
     const map = new Map(viewState.blocks.map((b) => [b.pos.join(','), b.state]));
@@ -626,7 +844,6 @@ export const App: React.FC = () => {
     return val;
   }, [activePreset, path.length, viewState]);
 
-  // 3D 红石八音盒实时播放头步位与开关状态
   const musicBoxReadout = useMemo(() => {
     if (activePreset !== 'music_box' || path.length > 0 || !viewState) return null;
     const map = new Map(viewState.blocks.map((b) => [b.pos.join(','), b.state]));
@@ -641,7 +858,6 @@ export const App: React.FC = () => {
     return { playing: Boolean(playing), steps };
   }, [activePreset, path.length, viewState]);
 
-  // 红石抓拍街机（Cyclone）实时计分、奖品钻石数与靶心高亮状态
   const arcadeReadout = useMemo(() => {
     if (activePreset !== 'arcade_cyclone' || path.length > 0 || !viewState) return null;
     const map = new Map(viewState.blocks.map((b) => [b.pos.join(','), b.state]));
@@ -669,32 +885,6 @@ export const App: React.FC = () => {
     };
   }, [activePreset, path.length, viewState]);
 
-  // 底部工具栏仅展示 3 颗高频/当前/自定义快捷芯片，其余收纳入分类芯片库抽屉避免拥挤
-  const quickChips = useMemo(() => {
-    if (!viewState || viewState.modules.length === 0) return [];
-    const byId = new Map(viewState.modules.map((m) => [m.id, m]));
-    const picked: typeof viewState.modules = [];
-    const add = (mod: (typeof viewState.modules)[number] | undefined) => {
-      if (!mod || picked.some((x) => x.id === mod.id) || picked.length >= 3) return;
-      picked.push(mod);
-    };
-    if (placement.kind === 'chip') {
-      add(byId.get(placement.module.id));
-    }
-    for (const m of viewState.modules) {
-      if (!(m.id in BUILTIN_CHIP_META)) add(m);
-    }
-    const defaults =
-      activePreset === 'adder8'
-        ? ['full_adder', 'half_adder', 'xor_gate']
-        : activePreset === 'sorter'
-          ? ['sorter_slice', 'auto_dropper', 'clock_gen']
-          : ['xor_gate', 't_flip_flop', 'clock_gen'];
-    for (const id of defaults) add(byId.get(id));
-    for (const m of viewState.modules) add(m);
-    return picked;
-  }, [viewState, placement, activePreset]);
-
   const maxYInWorld = useMemo(() => {
     if (!viewState || viewState.blocks.length === 0) return 5;
     return Math.max(2, ...viewState.blocks.map((b) => b.pos[1]));
@@ -714,6 +904,12 @@ export const App: React.FC = () => {
     );
   }, [selectedPos, selectedChipId, viewState]);
 
+  const selectedBlockMeta = useMemo(() => {
+    if (!selectedBlock) return null;
+    const info = describeBlock(selectedBlock.state);
+    return info.isInteractive ? info : null;
+  }, [selectedBlock]);
+
   const selectedInventory = useMemo(() => {
     if (!selectedPos || !viewState) return null;
     return (
@@ -723,10 +919,17 @@ export const App: React.FC = () => {
     );
   }, [selectedPos, viewState]);
 
+  const activeWorldTitle = useMemo(() => {
+    if (activePreset === 'shared') return '分享蓝图世界';
+    return presets.find((p) => p.id === activePreset)?.title ?? '红石浮空工坊';
+  }, [presets, activePreset]);
+
+  const chipIconUrl = useMemo(() => drawChipIcon('#226b5a'), []);
+
   if (loadError) {
     return (
       <div className="flex h-full w-full items-center justify-center p-6">
-        <div className="panel-card max-w-md rounded-xl p-6 space-y-2">
+        <div className="game-panel max-w-md rounded-2xl p-6 space-y-2">
           <h1 className="text-base font-semibold text-[var(--accent-redstone)]">WASM 内核加载失败</h1>
           <p className="font-mono-num text-xs text-[var(--ink-secondary)]">{loadError}</p>
         </div>
@@ -734,9 +937,12 @@ export const App: React.FC = () => {
     );
   }
 
+  const showInspectorCard =
+    encapStage === 'idle' && (selectedChip !== null || selectedBlockMeta !== null || selectedInventory !== null);
+
   return (
     <div className="relative h-full w-full overflow-hidden">
-      {/* 全视口 3D 体素红石工作台 */}
+      {/* 全视口 3D 暖阳浮空红石工坊 */}
       <SceneCanvas
         viewState={viewState}
         mode={mode}
@@ -752,6 +958,9 @@ export const App: React.FC = () => {
         encapPorts={encapPorts}
         highlightedPortIdx={highlightedPortIdx}
         cameraResetNonce={cameraResetNonce}
+        feedbackBatch={feedbackBatch}
+        drillRequest={drillRequest}
+        lastPlacedEvent={lastPlacedEvent}
         onBlockInteract={handleBlockInteract}
         onBlockPlace={handleBlockPlace}
         onBlockDelete={handleBlockDelete}
@@ -761,86 +970,84 @@ export const App: React.FC = () => {
         }}
         onChipDrillIn={handleDrillIntoChip}
         onChipRemove={handleChipRemove}
+        onSkyExitChip={() => {
+          if (pathRef.current.length > 0) {
+            navigateToPath(pathRef.current.slice(0, -1));
+          }
+        }}
         onBoxSelectChange={setEncapBox}
         onPickPortBlock={handlePickPortBlock}
       />
 
-      {/* 顶部浮动控制台：面包屑导航 + 时钟传输 + 预设与封装分享 */}
+      {/* 顶部极简游戏 HUD：左世界切换/面包屑 · 中运行倍速胶囊 · 右框选封装与图标工具组 */}
       <header className="pointer-events-none fixed top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2">
-        {/* 左侧：工坊标识与子世界钻入面包屑 */}
-        <div className="pointer-events-auto panel-card flex items-center gap-2 rounded-xl px-3 py-1.5">
-          <div className="flex items-center gap-1.5 pr-1">
-            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-[var(--accent-redstone)]" />
-            <span className="text-sm font-semibold tracking-tight">红石工坊</span>
-          </div>
-
-          <div className="h-4 w-px bg-[var(--border-hairline)]" />
-
-          <select
-            value={activePreset}
-            onChange={(e) => loadPreset(e.target.value)}
-            className="rounded-md bg-[var(--surface-inset)] px-2 py-1 text-xs font-medium text-[var(--ink-primary)] outline-none cursor-pointer"
+        {/* 左侧：游戏世界卡片切换按钮 + 芯片钻入面包屑 */}
+        <div className="pointer-events-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setShowWorldPicker(true);
+              setShowToolbox(false);
+            }}
+            className="game-btn game-btn-stone rounded-xl px-2.5 py-1.5 text-xs"
+            title="切换红石浮空世界"
           >
-            {presets.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.title}
-              </option>
-            ))}
-            {activePreset === 'shared' && <option value="shared">已载入分享蓝图</option>}
-          </select>
+            <img
+              src={getWorldIconUrl(activePreset)}
+              alt=""
+              className="pixel-art h-6 w-6 shrink-0"
+            />
+            <span className="max-w-[140px] truncate text-[13px] font-semibold">
+              {activeWorldTitle}
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+          </button>
 
-          {/* 层级子世界钻入路径 */}
-          <nav className="flex items-center gap-1 pl-1 text-xs">
-            <button
-              type="button"
-              onClick={() => navigateToPath([])}
-              className={`rounded px-1.5 py-0.5 font-medium ${
-                path.length === 0
-                  ? 'bg-[var(--accent-copper-soft)] text-[var(--accent-copper)]'
-                  : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-inset)]'
-              }`}
-            >
-              顶层世界
-            </button>
-            {viewState?.breadcrumbs.map((crumb, idx) => (
-              <React.Fragment key={crumb.instance_id}>
-                <ChevronRight className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                <button
-                  type="button"
-                  onClick={() => navigateToPath(path.slice(0, idx + 1))}
-                  className={`rounded px-1.5 py-0.5 font-mono-num text-[11px] font-medium ${
-                    idx === viewState.breadcrumbs.length - 1
-                      ? 'bg-[var(--accent-copper-soft)] text-[var(--accent-copper)]'
-                      : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-inset)]'
-                  }`}
-                >
-                  {crumb.label}
-                </button>
-              </React.Fragment>
-            ))}
-            {path.length > 0 && (
+          {path.length > 0 && viewState && (
+            <div className="game-panel flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs">
               <button
                 type="button"
                 onClick={() => navigateToPath(path.slice(0, -1))}
-                title="返回上一级世界 (Esc)"
-                className="ml-1 flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] hover:border-[var(--accent-copper)]"
+                className="game-btn game-btn-copper rounded-lg px-2 py-0.5 text-[11px]"
+                title="返回上一层 (Esc 或双击芯片外侧)"
               >
-                <ArrowUpLeft className="h-3 w-3" />
-                返回
+                <ArrowUpLeft className="h-3.5 w-3.5" />
+                返回上层
               </button>
-            )}
-          </nav>
+              <button
+                type="button"
+                onClick={() => navigateToPath([])}
+                className="rounded px-1.5 py-0.5 font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-inset)]"
+              >
+                顶层
+              </button>
+              {viewState.breadcrumbs.map((crumb, idx) => (
+                <React.Fragment key={crumb.instance_id}>
+                  <ChevronRight className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                  <button
+                    type="button"
+                    onClick={() => navigateToPath(path.slice(0, idx + 1))}
+                    className={`rounded px-1.5 py-0.5 font-mono-num text-[11px] font-semibold ${
+                      idx === viewState.breadcrumbs.length - 1
+                        ? 'bg-[var(--accent-copper-soft)] text-[var(--accent-copper)]'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-inset)]'
+                    }`}
+                  >
+                    {crumb.label}
+                  </button>
+                </React.Fragment>
+              ))}
+            </div>
+          )}
         </div>
 
-        {/* 中央：20Hz 仿真时钟与撤销/快照 */}
-        <div className="pointer-events-auto panel-card flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs">
+        {/* 中央：极简立体播放 + 单步 + 倍速胶囊 */}
+        <div className="pointer-events-auto game-panel flex items-center gap-1.5 rounded-xl px-2 py-1.5 text-xs">
           <button
             type="button"
             onClick={() => setRunning((r) => !r)}
-            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
-              running
-                ? 'bg-[var(--accent-redstone)] text-white'
-                : 'bg-[var(--surface-inset)] text-[var(--ink-primary)] hover:bg-[var(--border-hairline)]'
+            className={`game-btn rounded-lg px-3 py-1 text-xs ${
+              running ? 'game-btn-ruby' : 'game-btn-stone'
             }`}
             title="运行 / 暂停 (Space)"
           >
@@ -851,65 +1058,130 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={handleStepOnce}
-            title="单步推进 +1 游戏刻 (50ms)"
-            className="rounded-lg p-1.5 hover:bg-[var(--surface-inset)]"
+            title="单步前进 +1 刻"
+            className="game-btn game-btn-stone rounded-lg p-1.5"
           >
             <SkipForward className="h-3.5 w-3.5" />
           </button>
 
           <button
             type="button"
-            onClick={handleRunStable}
-            title="运行直至进入稳态"
-            className="rounded-lg p-1.5 hover:bg-[var(--surface-inset)]"
+            onClick={() => setSpeedIdx((i) => (i + 1) % SPEED_STEPS.length)}
+            title={`切换速度（当前 ${SPEED_STEPS[speedIdx].hint}）`}
+            className="game-btn game-btn-stone font-mono-num min-w-[54px] rounded-lg px-2 py-1 text-[11px]"
           >
-            <FastForward className="h-3.5 w-3.5" />
+            {SPEED_STEPS[speedIdx].label}
           </button>
+        </div>
 
-          <select
-            value={tps}
-            onChange={(e) => setTps(Number(e.target.value))}
-            className="font-mono-num rounded-md bg-[var(--surface-inset)] px-1.5 py-1 text-[11px] outline-none"
-          >
-            {SPEED_OPTIONS.map((opt) => (
-              <option key={opt.tps} value={opt.tps}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+        {/* 右侧：框选封装主按钮（顶层可见）+ 紧凑图标组 + 进阶工具箱 */}
+        <div className="pointer-events-auto flex items-center gap-1.5">
+          {path.length === 0 && (
+            <button
+              type="button"
+              onClick={startEncapsulation}
+              className={`game-btn rounded-xl px-3 py-1.5 text-xs ${
+                encapStage !== 'idle' ? 'game-btn-ruby' : 'game-btn-copper'
+              }`}
+            >
+              <Box className="h-3.5 w-3.5" />
+              {encapStage !== 'idle' ? '退出封装' : '框选封装'}
+            </button>
+          )}
 
-          <span className="font-mono-num min-w-[66px] text-center text-[11px] text-[var(--ink-secondary)]">
-            {viewState?.tick ?? 0} gt
-          </span>
+          <div className="game-panel flex items-center gap-1 rounded-xl px-1.5 py-1">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!viewState?.can_undo}
+              title="撤销 (Ctrl+Z)"
+              className="rounded-lg p-1.5 text-[var(--ink-primary)] hover:bg-[var(--surface-inset)] disabled:opacity-30"
+            >
+              <Undo2 className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={!viewState?.can_redo}
+              title="重做 (Ctrl+Y)"
+              className="rounded-lg p-1.5 text-[var(--ink-primary)] hover:bg-[var(--surface-inset)] disabled:opacity-30"
+            >
+              <Redo2 className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShareModal({ open: true, moduleId: null })}
+              title="蓝图分享与导入"
+              className="rounded-lg p-1.5 text-[var(--ink-primary)] hover:bg-[var(--surface-inset)]"
+            >
+              <Share2 className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                redstoneAudio.muted = !muted;
+                setMuted(!muted);
+              }}
+              title={muted ? '开启音效' : '静音'}
+              className="rounded-lg p-1.5 text-[var(--ink-primary)] hover:bg-[var(--surface-inset)]"
+            >
+              {muted ? (
+                <VolumeX className="h-4 w-4 text-[var(--ink-muted)]" />
+              ) : (
+                <Volume2 className="h-4 w-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowToolbox((s) => !s)}
+              title="更多工坊工具（重置、快照、切层）"
+              className={`rounded-lg p-1.5 transition ${
+                showToolbox
+                  ? 'bg-[var(--accent-copper)] text-white'
+                  : 'text-[var(--ink-primary)] hover:bg-[var(--surface-inset)]'
+              }`}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      </header>
 
-          <div className="h-4 w-px bg-[var(--border-hairline)]" />
+      {/* 右上角进阶工具收纳菜单（保持主游戏界面清爽） */}
+      {showToolbox && encapStage === 'idle' && (
+        <div className="game-panel fixed top-16 right-3 z-30 w-60 rounded-2xl p-3 text-xs space-y-2.5">
+          <div className="flex items-center justify-between border-b-2 border-[var(--border-hairline)] pb-1.5">
+            <span className="font-semibold text-[var(--ink-primary)]">工坊工具箱</span>
+            <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+              {viewState?.tick ?? 0} gt
+            </span>
+          </div>
 
-          <button
-            type="button"
-            onClick={handleUndo}
-            disabled={!viewState?.can_undo}
-            title="撤销 (Ctrl+Z)"
-            className="rounded-lg p-1.5 hover:bg-[var(--surface-inset)] disabled:opacity-30"
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleRedo}
-            disabled={!viewState?.can_redo}
-            title="重做 (Ctrl+Y)"
-            className="rounded-lg p-1.5 hover:bg-[var(--surface-inset)] disabled:opacity-30"
-          >
-            <Redo2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleReset}
-            title="重置运行态到蓝图初始状态"
-            className="rounded-lg p-1.5 hover:bg-[var(--surface-inset)]"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </button>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                handleRunStable();
+                setShowToolbox(false);
+              }}
+              className="game-btn game-btn-stone rounded-lg px-2 py-1.5 text-[11px]"
+            >
+              <FastForward className="h-3.5 w-3.5" />
+              快进稳态
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleReset();
+                setShowToolbox(false);
+              }}
+              className="game-btn game-btn-stone rounded-lg px-2 py-1.5 text-[11px]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              重置场景
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => {
@@ -925,7 +1197,7 @@ export const App: React.FC = () => {
                 }
               } else {
                 setSavedSnapshot(wb.snapshot_json());
-                flashToast(`已捕获第 ${viewState?.tick ?? 0} 刻全量快照（再次点击可回滚）`);
+                flashToast(`已保存第 ${viewState?.tick ?? 0} 刻快照`);
               }
             }}
             onContextMenu={(e) => {
@@ -935,62 +1207,132 @@ export const App: React.FC = () => {
                 flashToast(`已覆盖保存第 ${viewState?.tick ?? 0} 刻快照`);
               }
             }}
-            title={savedSnapshot ? '左键回滚快照 / 右键重新拍照' : '捕获当前运行态全量快照'}
-            className={`rounded-lg p-1.5 ${
-              savedSnapshot
-                ? 'bg-[var(--accent-copper-soft)] text-[var(--accent-copper)]'
-                : 'hover:bg-[var(--surface-inset)]'
+            className={`game-btn w-full rounded-lg px-2.5 py-1.5 text-[11px] ${
+              savedSnapshot ? 'game-btn-copper' : 'game-btn-stone'
             }`}
           >
             <Camera className="h-3.5 w-3.5" />
+            {savedSnapshot ? '回滚运行快照（右键重拍）' : '保存运行态快照'}
           </button>
+
+          {/* 水平切层剖面控制 */}
+          <div className="rounded-xl bg-[var(--surface-inset)] p-2 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="flex items-center gap-1 font-medium text-[var(--ink-secondary)]">
+                <Layers className="h-3.5 w-3.5" />
+                Y 轴切层剖面
+              </span>
+              <button
+                type="button"
+                onClick={() => setMaxLayerY(null)}
+                className="font-mono-num rounded px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-copper)] hover:bg-[var(--surface-elevated)]"
+              >
+                {maxLayerY === null ? '全部层' : `Y ≤ ${maxLayerY} · 恢复`}
+              </button>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={maxYInWorld}
+              value={maxLayerY ?? maxYInWorld}
+              onChange={(e) => setMaxLayerY(Number(e.target.value))}
+              className="w-full cursor-pointer accent-[var(--accent-copper)]"
+            />
+          </div>
         </div>
+      )}
 
-        {/* 右侧：电路封装、蓝图分享与音效 */}
-        <div className="pointer-events-auto panel-card flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs">
-          <button
-            type="button"
-            disabled={path.length > 0}
-            onClick={startEncapsulation}
-            className={`flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition disabled:opacity-40 ${
-              encapStage !== 'idle'
-                ? 'bg-[var(--accent-redstone)] text-white hover:opacity-95'
-                : 'bg-[var(--accent-copper)] text-white hover:opacity-95'
-            }`}
-          >
-            <Box className="h-3.5 w-3.5" />
-            {encapStage !== 'idle' ? '退出封装' : '封装芯片'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShareModal({ open: true, moduleId: null })}
-            className="flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-elevated)] px-2.5 py-1 font-medium hover:border-[var(--accent-copper)]"
-          >
-            <Share2 className="h-3.5 w-3.5" />
-            蓝图分享
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              redstoneAudio.muted = !muted;
-              setMuted(!muted);
-            }}
-            title={muted ? '开启红石音效' : '静音'}
-            className="rounded-lg p-1.5 hover:bg-[var(--surface-inset)]"
-          >
-            {muted ? <VolumeX className="h-3.5 w-3.5 text-[var(--ink-muted)]" /> : <Volume2 className="h-3.5 w-3.5" />}
-          </button>
+      {/* 左上角互动作品专属游戏仪表牌 */}
+      {arcadeReadout && encapStage === 'idle' && (
+        <div className="pointer-events-none fixed top-24 left-3 z-10 lg:top-16">
+          <div className="pointer-events-auto game-panel rounded-2xl px-3.5 py-2.5 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <div className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                  Cyclone 光速靶机
+                </div>
+                <div className="text-[11px] text-[var(--ink-secondary)]">
+                  玻璃框黄金靶心亮起时按下抓拍，双击任意芯片可钻入看原理
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleBlockInteract([3, 1, 10])}
+                className={`game-btn shrink-0 rounded-xl px-4 py-2 text-xs ${
+                  arcadeReadout.bullseyeLit ? 'game-btn-gold' : 'game-btn-ruby'
+                }`}
+              >
+                {arcadeReadout.bullseyeLit ? '靶心亮起 · 抓拍' : '按下抓拍'}
+              </button>
+            </div>
+            <div className="font-mono-num flex items-center gap-3 text-xs">
+              <span>
+                得分{' '}
+                <strong className="text-sm text-[var(--accent-redstone)]">
+                  {arcadeReadout.score}
+                </strong>
+              </span>
+              <span className="text-[var(--border-strong)]">·</span>
+              <span>
+                奖品箱钻石{' '}
+                <strong className="text-sm text-[var(--accent-copper)]">
+                  {arcadeReadout.diamonds}
+                </strong>{' '}
+                颗
+              </span>
+              {arcadeReadout.bullseyeLit && (
+                <span className="rounded-md bg-[#fde9bd] px-2 py-0.5 text-[10px] font-semibold text-[#9e5c0a]">
+                  命中窗口
+                </span>
+              )}
+            </div>
+          </div>
         </div>
-      </header>
+      )}
 
-      {/* 8 位加法器实时算式读数牌（交互式教学/游乐反馈） */}
-      {adderReadout && encapStage === 'idle' && (
-        <div className="pointer-events-none fixed top-28 left-3 z-10 lg:top-16">
-          <div className="panel-card rounded-xl px-3.5 py-2 text-xs">
+      {musicBoxReadout && encapStage === 'idle' && (
+        <div className="pointer-events-none fixed top-24 left-3 z-10 lg:top-16">
+          <div className="pointer-events-auto game-panel rounded-2xl px-3.5 py-2.5 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                C 大调五声八音盒
+              </span>
+              <button
+                type="button"
+                onClick={() => handleBlockInteract([-1, 1, 0])}
+                className={`game-btn rounded-lg px-2.5 py-0.5 text-[11px] ${
+                  musicBoxReadout.playing ? 'game-btn-copper' : 'game-btn-stone'
+                }`}
+              >
+                {musicBoxReadout.playing ? '演奏中 · 暂停' : '已暂停 · 演奏'}
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {musicBoxReadout.steps.map((lit, idx) => (
+                <span
+                  key={idx}
+                  className={`font-mono-num flex h-6 w-6 items-center justify-center rounded-md border text-[11px] font-semibold transition ${
+                    lit
+                      ? 'border-[#8d1912] bg-[var(--accent-redstone)] text-white shadow-[0_2px_0_#8d1912]'
+                      : 'border-[var(--border-hairline)] bg-[var(--surface-inset)] text-[var(--ink-muted)]'
+                  }`}
+                >
+                  {idx + 1}
+                </span>
+              ))}
+            </div>
             <div className="text-[11px] text-[var(--ink-secondary)]">
-              点击北排拉杆拨动二进制 A / B，双击任意全加器芯片可钻入内部
+              直接点击 3D 矩阵拉杆实时改谱（北→南：C5 / A4 / G4 / E4 / C4）
+            </div>
+          </div>
+        </div>
+      )}
+
+      {adderReadout && encapStage === 'idle' && (
+        <div className="pointer-events-none fixed top-24 left-3 z-10 lg:top-16">
+          <div className="game-panel rounded-2xl px-3.5 py-2 text-xs">
+            <div className="text-[11px] text-[var(--ink-secondary)]">
+              拨动北排拉杆输入二进制 A / B，双击任意全加器芯片可钻入两层内部电路
             </div>
             <div className="font-mono-num mt-1 flex items-baseline gap-2 text-sm font-semibold">
               <span>A = {adderReadout.a}</span>
@@ -1006,125 +1348,14 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* 3D 红石八音盒实时节拍与演奏控制卡 */}
-      {musicBoxReadout && encapStage === 'idle' && (
-        <div className="pointer-events-none fixed top-28 left-3 z-10 lg:top-16">
-          <div className="pointer-events-auto panel-card rounded-xl px-3.5 py-2.5 text-xs space-y-1.5">
-            <div className="flex items-center justify-between gap-3">
-              <span className="font-semibold text-[var(--ink-primary)]">
-                3D 红石八音盒 · C 大调五声音阶
-              </span>
-              <button
-                type="button"
-                onClick={() => handleBlockInteract([-1, 1, 0])}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                  musicBoxReadout.playing
-                    ? 'bg-[var(--accent-copper)] text-white'
-                    : 'bg-[var(--surface-inset)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                {musicBoxReadout.playing ? '演奏中 · 点击暂停' : '已暂停 · 点击演奏'}
-              </button>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-[var(--ink-secondary)]">节拍</span>
-              {musicBoxReadout.steps.map((lit, idx) => (
-                <span
-                  key={idx}
-                  className={`font-mono-num flex h-5 w-5 items-center justify-center rounded-md text-[10px] font-semibold transition ${
-                    lit
-                      ? 'bg-[var(--accent-redstone)] text-white shadow-xs'
-                      : 'bg-[var(--surface-inset)] text-[var(--ink-muted)]'
-                  }`}
-                >
-                  {idx + 1}
-                </span>
-              ))}
-            </div>
-            <div className="text-[11px] text-[var(--ink-muted)]">
-              直接点击 3D 矩阵拉杆实时改谱（北→南：C5 / A4 / G4 / E4 / C4）· 调 TPS 改速度
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 红石抓拍街机（Cyclone）计分板与快捷抓拍按键 */}
-      {arcadeReadout && encapStage === 'idle' && (
-        <div className="pointer-events-none fixed top-28 left-3 z-10 lg:top-16">
-          <div className="pointer-events-auto panel-card rounded-xl px-3.5 py-2.5 text-xs space-y-2">
-            <div className="flex items-center justify-between gap-4">
-              <div className="space-y-0.5">
-                <div className="font-semibold text-[var(--ink-primary)]">
-                  红石抓拍街机 · Cyclone 光速靶机
-                </div>
-                <div className="text-[11px] text-[var(--ink-secondary)]">
-                  当玻璃框内第 4 盏黄金靶心灯亮起时，按下前方木按钮或点右侧抓拍！
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleBlockInteract([3, 1, 10])}
-                className={`shrink-0 rounded-xl px-4 py-2 text-xs font-bold text-white shadow-sm transition active:scale-95 ${
-                  arcadeReadout.bullseyeLit
-                    ? 'bg-[#d97706] ring-2 ring-[#fbbf24]'
-                    : 'bg-[var(--accent-redstone)] hover:opacity-95'
-                }`}
-              >
-                {arcadeReadout.bullseyeLit ? '★ 抓拍命中！' : '按下抓拍'}
-              </button>
-            </div>
-            <div className="font-mono-num flex items-center gap-3 text-xs">
-              <span>
-                得分：<strong className="text-sm text-[var(--accent-redstone)]">{arcadeReadout.score}</strong>
-              </span>
-              <span className="text-[var(--border-strong)]">|</span>
-              <span>
-                奖品箱钻石：<strong className="text-sm text-[var(--accent-copper)]">{arcadeReadout.diamonds}</strong> 颗
-              </span>
-              {arcadeReadout.bullseyeLit && (
-                <span className="rounded-full bg-[#fef3c7] px-2 py-0.5 text-[10px] font-semibold text-[#b45309]">
-                  靶心已亮
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 钻入封装芯片内部子世界时的显微镜状态提示卡 */}
-      {path.length > 0 && viewState && viewState.breadcrumbs.length > 0 && encapStage === 'idle' && (
-        <div className="pointer-events-none fixed top-28 left-3 z-10 lg:top-16">
-          <div className="pointer-events-auto panel-card flex items-center gap-3 rounded-xl border border-[var(--accent-copper)]/40 px-3.5 py-2 text-xs">
-            <div>
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--accent-copper)]">
-                <Cpu className="h-3.5 w-3.5" />
-                芯片内部电路：{viewState.breadcrumbs[viewState.breadcrumbs.length - 1].label}
-              </div>
-              <div className="text-[11px] text-[var(--ink-secondary)]">
-                实时透视内部 3D 红石运行 · 双击嵌套子芯片可继续钻入 · 按 Esc 返回上层
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => navigateToPath(path.slice(0, -1))}
-              className="flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent-copper)] px-2.5 py-1 font-medium text-white hover:opacity-95"
-            >
-              <ArrowUpLeft className="h-3.5 w-3.5" />
-              返回上层
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* 标准芯片实验台 4 位计数器实时读数牌 */}
       {chipLabCounter !== null && encapStage === 'idle' && (
-        <div className="pointer-events-none fixed top-28 left-3 z-10 lg:top-16">
-          <div className="panel-card rounded-xl px-3.5 py-2 text-xs">
+        <div className="pointer-events-none fixed top-24 left-3 z-10 lg:top-16">
+          <div className="game-panel rounded-2xl px-3.5 py-2 text-xs">
             <div className="text-[11px] text-[var(--ink-secondary)]">
-              拨动各站拉杆体验内置芯片，双击任意芯片可钻入查看真实 3D 红石构造
+              拨动各站拉杆体验标准芯片，双击任意芯片平滑进入内部 3D 电路
             </div>
             <div className="font-mono-num mt-1 flex items-baseline gap-2 text-sm font-semibold">
-              <span>4位计数器 =</span>
+              <span>4 位计数器</span>
               <span className="text-[var(--accent-redstone)]">{chipLabCounter}</span>
               <span className="text-[11px] font-normal text-[var(--ink-muted)]">
                 ({chipLabCounter.toString(2).padStart(4, '0')})
@@ -1134,35 +1365,61 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* 右侧上下文检视器（选中封装芯片或方块/容器时自动浮现） */}
-      {encapStage === 'idle' && (selectedChip || selectedBlock) && (
-        <aside className="panel-card fixed top-16 right-3 z-20 w-72 rounded-xl p-3.5 text-xs space-y-3">
+      {/* 芯片内部透视状态卡（简洁不遮挡，提示双击空白处或按 Esc 返回） */}
+      {path.length > 0 && viewState && viewState.breadcrumbs.length > 0 && encapStage === 'idle' && (
+        <div className="pointer-events-none fixed top-24 left-3 z-10 lg:top-16">
+          <div className="game-panel rounded-2xl px-3.5 py-2 text-xs space-y-0.5">
+            <div className="flex items-center gap-1.5 font-semibold text-[var(--accent-copper)]">
+              <Cpu className="h-3.5 w-3.5" />
+              芯片内部：{viewState.breadcrumbs[viewState.breadcrumbs.length - 1].label}
+            </div>
+            <div className="text-[11px] text-[var(--ink-secondary)]">
+              可自由观察或实验红石信号 · 双击芯片外侧或按 Esc 退回父世界
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 右侧紧凑游戏化状态卡（彻底告别原始 JSON 调试框） */}
+      {showInspectorCard && (
+        <aside className="game-panel fixed top-16 right-3 z-20 w-68 rounded-2xl p-3.5 text-xs space-y-3">
           {selectedChip ? (
             <>
               <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-1.5 font-semibold text-sm">
-                    <Cpu className="h-4 w-4 text-[var(--accent-copper)]" />
-                    {selectedChip.label}
-                  </div>
-                  <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                    {selectedChip.module_name} · 外壳 {selectedChip.shell_size.join('×')} · 原点 (
-                    {selectedChip.origin.join(', ')})
+                <div className="flex items-center gap-2 min-w-0">
+                  <img src={chipIconUrl} alt="" className="pixel-art h-8 w-8 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold">{selectedChip.label}</div>
+                    <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                      {selectedChip.module_name}
+                    </div>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedChipId(null);
+                    setSelectedPos(null);
+                  }}
+                  className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-inset)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
 
               <div className="space-y-1">
-                <div className="font-medium text-[var(--ink-secondary)]">引脚实时状态</div>
-                <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
+                <div className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                  引脚实时电平
+                </div>
+                <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
                   {selectedChip.ports.map((p) => (
                     <div
                       key={p.id}
-                      className="flex items-center justify-between rounded-md bg-[var(--surface-inset)] px-2 py-1"
+                      className="flex items-center justify-between rounded-lg bg-[var(--surface-inset)] px-2 py-1"
                     >
                       <div className="flex items-center gap-1.5">
                         <span
-                          className={`h-2 w-2 rounded-full ${
+                          className={`h-2.5 w-2.5 rounded-full ${
                             p.kind === 'Item'
                               ? 'bg-[var(--accent-amber)]'
                               : p.power > 0
@@ -1170,162 +1427,333 @@ export const App: React.FC = () => {
                                 : 'bg-[var(--border-strong)]'
                           }`}
                         />
-                        <span className="font-mono-num font-medium">{p.name}</span>
+                        <span className="font-mono-num font-semibold">{p.name}</span>
                         <span className="text-[10px] text-[var(--ink-muted)]">
-                          {p.dir} · {p.outer_face}
+                          {DIR_CN[p.outer_face] ?? p.outer_face}
                         </span>
                       </div>
                       <span className="font-mono-num font-semibold">
-                        {p.kind === 'Item' ? 'ITEM' : p.power}
+                        {p.kind === 'Item' ? '物品' : p.power}
                       </span>
                     </div>
                   ))}
                 </div>
               </div>
 
-              <div className="flex gap-1.5 pt-1">
+              <div className="flex gap-1.5 pt-0.5">
                 {!selectedChip.is_native && (
                   <button
                     type="button"
-                    onClick={() => handleDrillIntoChip(selectedChip.id)}
-                    className="flex-1 rounded-lg bg-[var(--accent-copper)] py-1.5 font-medium text-white hover:opacity-95"
+                    onClick={() => triggerAnimatedDrill(selectedChip.id)}
+                    className="game-btn game-btn-copper flex-1 rounded-xl py-1.5 text-xs"
                   >
-                    钻入芯片内部
+                    打开内部电路
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => setShareModal({ open: true, moduleId: selectedChip.module_id })}
-                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-elevated)] px-2.5 py-1.5 hover:border-[var(--accent-copper)]"
+                  className="game-btn game-btn-stone rounded-xl px-2.5 py-1.5 text-xs"
+                  title="导出该芯片分享码"
                 >
-                  分享模块
+                  <Share2 className="h-3.5 w-3.5" />
                 </button>
                 {path.length === 0 && (
                   <button
                     type="button"
                     onClick={() => handleChipRemove(selectedChip.id)}
-                    className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--accent-redstone)] hover:bg-[var(--accent-redstone-soft)]"
-                    title="移除该芯片实例"
+                    className="game-btn game-btn-stone rounded-xl px-2 py-1.5 text-[var(--accent-redstone)]"
+                    title="移除该芯片"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>
             </>
-          ) : selectedBlock ? (
+          ) : (
             <>
-              <div>
-                <div className="font-semibold text-sm">{blockKindName(selectedBlock.state)}</div>
-                <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                  坐标 ({selectedBlock.pos.join(', ')})
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-semibold">
+                    {selectedBlockMeta?.title ?? '容器库存'}
+                  </div>
+                  {selectedBlockMeta?.badge && (
+                    <div className="text-[11px] text-[var(--ink-secondary)]">
+                      {selectedBlockMeta.badge}
+                    </div>
+                  )}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPos(null)}
+                  className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-inset)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <pre className="font-mono-num overflow-x-auto rounded-lg bg-[var(--surface-inset)] p-2 text-[11px] leading-relaxed">
-                {JSON.stringify(selectedBlock.state, null, 2)}
-              </pre>
-              {selectedInventory && (
+
+              {/* 15 格红石信号强度条 */}
+              {selectedBlockMeta?.power !== undefined && (
                 <div className="space-y-1">
-                  <div className="flex justify-between font-medium text-[var(--ink-secondary)]">
-                    <span>容器库存（共 {selectedInventory.total} 件）</span>
-                    <span className="font-mono-num">比较器 = {selectedInventory.comparator}</span>
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[var(--ink-secondary)]">红石信号强度</span>
+                    <span className="font-mono-num font-semibold text-[var(--accent-redstone)]">
+                      {selectedBlockMeta.power} / 15
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-15 gap-0.5 rounded-md bg-[var(--surface-inset)] p-1">
+                    {Array.from({ length: 15 }, (_, i) => (
+                      <span
+                        key={i}
+                        className={`h-2.5 rounded-[2px] ${
+                          i < (selectedBlockMeta.power ?? 0)
+                            ? 'bg-[var(--accent-redstone)]'
+                            : 'bg-[var(--border-hairline)]'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 容器库存图鉴卡片 */}
+              {selectedInventory && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-[var(--ink-secondary)]">
+                      库存共 {selectedInventory.total} 件
+                    </span>
+                    <span className="font-mono-num font-semibold text-[var(--accent-copper)]">
+                      比较器 {selectedInventory.comparator}
+                    </span>
                   </div>
                   <div className="max-h-36 overflow-y-auto space-y-1">
-                    {selectedInventory.slots.map((slot, idx) =>
-                      slot ? (
+                    {selectedInventory.slots.map((slot, idx) => {
+                      if (!slot) return null;
+                      const rawName = slot[0].replace('minecraft:', '');
+                      const cn = ITEM_CN[rawName] ?? rawName;
+                      return (
                         <div
                           key={idx}
-                          className="flex justify-between rounded bg-[var(--surface-inset)] px-2 py-1 font-mono-num text-[11px]"
+                          className="flex items-center justify-between rounded-lg bg-[var(--surface-inset)] px-2.5 py-1 text-xs"
                         >
-                          <span className="truncate">{slot[0].replace('minecraft:', '')}</span>
-                          <span>×{slot[1]}</span>
+                          <span className="truncate font-medium">{cn}</span>
+                          <span className="font-mono-num font-semibold">×{slot[1]}</span>
                         </div>
-                      ) : null,
-                    )}
+                      );
+                    })}
                     {selectedInventory.total === 0 && (
-                      <div className="text-[var(--ink-muted)]">容器当前为空</div>
+                      <div className="rounded-lg bg-[var(--surface-inset)] px-2.5 py-2 text-center text-[11px] text-[var(--ink-muted)]">
+                        容器当前为空
+                      </div>
                     )}
                   </div>
                 </div>
               )}
             </>
-          ) : null}
+          )}
         </aside>
       )}
 
-      {/* Y 轴分层剖面控制器（点选引脚时自动让位至左下角，便于剖切多层电路点选内部引脚） */}
-      {encapStage !== 'selecting' && (
-        <div
-          className={`panel-card fixed z-20 flex flex-col items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs ${
-            encapStage === 'picking_ports' ? 'bottom-4 left-3' : 'right-3 bottom-24'
-          }`}
-        >
-        <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--ink-secondary)]">
-          <Layers className="h-3.5 w-3.5" />
-          切层
+      {/* 封装点选引脚阶段的左下角切层器（不遮挡右侧抽屉） */}
+      {encapStage === 'picking_ports' && (
+        <div className="game-panel fixed bottom-4 left-3 z-20 flex flex-col items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs">
+          <div className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ink-secondary)]">
+            <Layers className="h-3.5 w-3.5" />
+            切层
+          </div>
+          <button
+            type="button"
+            onClick={() => setMaxLayerY(null)}
+            className={`rounded px-1.5 py-0.5 font-mono-num text-[11px] font-semibold ${
+              maxLayerY === null
+                ? 'bg-[var(--accent-copper-soft)] text-[var(--accent-copper)]'
+                : 'hover:bg-[var(--surface-inset)]'
+            }`}
+          >
+            全部
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={maxYInWorld}
+            value={maxLayerY ?? maxYInWorld}
+            onChange={(e) => setMaxLayerY(Number(e.target.value))}
+            className="h-20 cursor-pointer accent-[var(--accent-copper)] [writing-mode:vertical-lr] [direction:rtl]"
+          />
+          <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+            Y≤{maxLayerY ?? maxYInWorld}
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={() => setMaxLayerY(null)}
-          className={`rounded px-1.5 py-0.5 font-mono-num text-[11px] ${
-            maxLayerY === null
-              ? 'bg-[var(--accent-copper-soft)] font-semibold text-[var(--accent-copper)]'
-              : 'hover:bg-[var(--surface-inset)]'
-          }`}
-        >
-          全部
-        </button>
-        <input
-          type="range"
-          min={0}
-          max={maxYInWorld}
-          value={maxLayerY ?? maxYInWorld}
-          onChange={(e) => setMaxLayerY(Number(e.target.value))}
-          className="h-20 cursor-pointer accent-[var(--accent-copper)] [writing-mode:vertical-lr] [direction:rtl]"
-        />
-        <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-          Y≤{maxLayerY ?? maxYInWorld}
-        </span>
-      </div>
       )}
 
-      {/* 底部主操作坞：模式切换 + 方块快捷栏 + 可直接使用的封装芯片库 */}
+      {/* 底部 Minecraft 风格立体热键栏 + 方块背包 + 芯片背包 */}
       {encapStage === 'idle' && (
-      <footer className="pointer-events-none fixed right-3 bottom-3 left-3 z-20 flex flex-col items-center gap-1.5">
-        {/* 展开后的分类封装芯片库抽屉 */}
-        {showChipLibrary && viewState && (
-          <ChipLibraryDrawer
-            modules={viewState.modules}
-            activeModuleId={
-              mode === 'build' && placement.kind === 'chip' ? placement.module.id : null
-            }
-            onSelect={(mod) => {
-              setPlacement({ kind: 'chip', module: mod });
-              setMode('build');
-              setShowChipLibrary(false);
-            }}
-            onClose={() => setShowChipLibrary(false)}
-          />
-        )}
+        <footer className="pointer-events-none fixed right-3 bottom-3 left-3 z-20 flex flex-col items-center gap-2">
+          {/* 展开后的分类封装芯片背包 */}
+          {showChipLibrary && viewState && (
+            <ChipLibraryDrawer
+              modules={viewState.modules}
+              activeModuleId={
+                mode === 'build' && placement.kind === 'chip' ? placement.module.id : null
+              }
+              onSelect={(mod) => {
+                setPlacement({ kind: 'chip', module: mod });
+                setMode('build');
+                setShowChipLibrary(false);
+              }}
+              onClose={() => setShowChipLibrary(false)}
+            />
+          )}
 
-        {/* 摆放芯片时的引脚速查提示条 */}
-        {!showChipLibrary && !showAllBlocks && mode === 'build' && placement.kind === 'chip' && (
-          <div className="pointer-events-none panel-card flex items-center gap-2 rounded-full border border-[var(--accent-copper)]/35 px-3.5 py-1 text-[11px]">
-            <Cpu className="h-3.5 w-3.5 text-[var(--accent-copper)]" />
-            <span className="font-semibold text-[var(--ink-primary)]">
-              {getChipShortName(placement.module)}
-            </span>
-            <span className="font-mono-num text-[var(--accent-copper)]">
-              {formatChipPinsCompact(placement.module)}
-            </span>
-            <span className="text-[var(--ink-muted)]">· R 旋转 · F 镜像</span>
-          </div>
-        )}
+          {/* 展开后的全量方块背包 */}
+          {showAllBlocks && (
+            <div className="pointer-events-auto game-panel w-[min(94vw,44rem)] rounded-2xl p-3 space-y-2">
+              <div className="flex items-center justify-between border-b-2 border-[var(--border-hairline)] pb-2">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
+                  <Backpack className="h-4 w-4 text-[var(--accent-amber)]" />
+                  红石方块背包 ({BLOCK_PALETTE.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAllBlocks(false)}
+                  className="game-btn game-btn-stone rounded-lg p-1"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="grid max-h-60 grid-cols-5 sm:grid-cols-7 gap-1.5 overflow-y-auto pr-1">
+                {BLOCK_PALETTE.map((item) => {
+                  const active =
+                    mode === 'build' && placement.kind === 'block' && placement.item.id === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setPlacement({ kind: 'block', item });
+                        setMode('build');
+                        setShowAllBlocks(false);
+                      }}
+                      className={`flex flex-col items-center gap-1 rounded-xl border-2 p-2 text-center transition ${
+                        active
+                          ? 'border-[#d98e1e] bg-[#fff9eb] shadow-[0_2px_0_#a3650d]'
+                          : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] hover:border-[var(--border-strong)]'
+                      }`}
+                    >
+                      <img
+                        src={getBlockIconUrl(item.id)}
+                        alt={item.label}
+                        className="pixel-art h-8 w-8"
+                      />
+                      <span className="w-full truncate text-[11px] font-medium">{item.short}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
-        {/* 展开后的全量方块抽屉 */}
-        {showAllBlocks && (
-          <div className="pointer-events-auto panel-card max-w-3xl rounded-xl p-2.5">
-            <div className="grid grid-cols-6 sm:grid-cols-8 gap-1.5">
-              {BLOCK_PALETTE.map((item) => {
+          {/* 搭建模式引脚与朝向提示条 */}
+          {!showChipLibrary && !showAllBlocks && mode === 'build' && (
+            <div className="pointer-events-auto game-panel flex items-center gap-2 rounded-xl px-3 py-1 text-[11px]">
+              {placement.kind === 'chip' ? (
+                <>
+                  <img src={chipIconUrl} alt="" className="pixel-art h-5 w-5" />
+                  <span className="font-semibold text-[var(--ink-primary)]">
+                    {getChipShortName(placement.module)}
+                  </span>
+                  <span className="font-mono-num font-medium text-[var(--accent-copper)]">
+                    {formatChipPinsCompact(placement.module)}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <img
+                    src={getBlockIconUrl(placement.item.id)}
+                    alt=""
+                    className="pixel-art h-5 w-5"
+                  />
+                  <span className="font-semibold text-[var(--ink-primary)]">
+                    {placement.item.label}
+                  </span>
+                </>
+              )}
+              <span className="text-[var(--border-strong)]">|</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setFacing((f) => nextFacing(f));
+                  setChipRotation((r) => (r + 1) % 4);
+                }}
+                className="flex items-center gap-1 rounded bg-[var(--surface-inset)] px-1.5 py-0.5 font-mono-num font-semibold hover:bg-[var(--border-hairline)]"
+                title="旋转朝向 (R)"
+              >
+                <RotateCw className="h-3 w-3" />
+                朝{DIR_CN[facing]} <span className="keycap">R</span>
+              </button>
+              {placement.kind === 'chip' && (
+                <button
+                  type="button"
+                  onClick={() => setChipMirrorX((m) => !m)}
+                  className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold ${
+                    chipMirrorX
+                      ? 'bg-[var(--accent-copper)] text-white'
+                      : 'bg-[var(--surface-inset)] text-[var(--ink-secondary)]'
+                  }`}
+                  title="镜像翻转芯片 (F)"
+                >
+                  <FlipHorizontal2 className="h-3 w-3" />
+                  镜像 <span className="keycap">F</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 主热键栏底座 */}
+          <div className="pointer-events-auto game-panel flex max-w-full items-center gap-2 rounded-2xl px-2.5 py-2">
+            {/* 三态动作开关：交互 / 搭建 / 拆除 */}
+            <div className="flex flex-col sm:flex-row gap-1">
+              <button
+                type="button"
+                onClick={() => setMode('interact')}
+                className={`game-btn rounded-xl px-2.5 py-2 text-xs ${
+                  mode === 'interact' ? 'game-btn-gold' : 'game-btn-stone'
+                }`}
+                title="左键拨动拉杆/按钮，双击芯片钻入内部"
+              >
+                <Hand className="h-4 w-4" />
+                <span className="hidden md:inline">交互</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('build')}
+                className={`game-btn rounded-xl px-2.5 py-2 text-xs ${
+                  mode === 'build' ? 'game-btn-copper' : 'game-btn-stone'
+                }`}
+                title="左键放置选中的方块或芯片"
+              >
+                <Hammer className="h-4 w-4" />
+                <span className="hidden md:inline">搭建</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('delete')}
+                className={`game-btn rounded-xl px-2.5 py-2 text-xs ${
+                  mode === 'delete' ? 'game-btn-ruby' : 'game-btn-stone'
+                }`}
+                title="左键拆除方块或芯片"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span className="hidden md:inline">拆除</span>
+              </button>
+            </div>
+
+            <div className="h-9 w-[2px] rounded-full bg-[var(--border-hairline)]" />
+
+            {/* 8 格 Minecraft 视觉热键槽（1-8 快捷键） */}
+            <div className="flex items-center gap-1.5">
+              {BLOCK_PALETTE.slice(0, 8).map((item, idx) => {
                 const active =
                   mode === 'build' && placement.kind === 'block' && placement.item.id === item.id;
                 return (
@@ -1336,188 +1764,72 @@ export const App: React.FC = () => {
                       setPlacement({ kind: 'block', item });
                       setMode('build');
                       setShowAllBlocks(false);
+                      setShowChipLibrary(false);
                     }}
-                    className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left text-xs transition ${
-                      active
-                        ? 'border-[var(--accent-copper)] bg-[var(--accent-copper-soft)] font-medium'
-                        : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] hover:border-[var(--border-strong)]'
-                    }`}
+                    title={`${item.label} (快捷键 ${idx + 1})`}
+                    className={`hotbar-slot ${active ? 'hotbar-slot-active' : ''}`}
                   >
-                    <span
-                      className="h-3 w-3 shrink-0 rounded-xs border border-black/15"
-                      style={{ background: item.swatch }}
+                    <span className="keycap absolute top-0.5 left-1">{idx + 1}</span>
+                    <img
+                      src={getBlockIconUrl(item.id)}
+                      alt={item.short}
+                      className="pixel-art h-7 w-7 mt-0.5"
                     />
-                    <span className="truncate">{item.short}</span>
+                    <span className="text-[10px] font-semibold leading-none text-[var(--ink-secondary)]">
+                      {item.short}
+                    </span>
                   </button>
                 );
               })}
             </div>
-          </div>
-        )}
 
-        <div className="pointer-events-auto panel-card flex max-w-full flex-wrap items-center gap-2 rounded-2xl px-3 py-2">
-          {/* 工具模式 */}
-          <div className="flex gap-1 rounded-lg bg-[var(--surface-inset)] p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setMode('interact')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
-                mode === 'interact'
-                  ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-xs'
-                  : 'text-[var(--ink-secondary)]'
-              }`}
-              title="左键拨动拉杆/按钮/调中继器，双击钻入封装芯片"
-            >
-              <Hand className="h-3.5 w-3.5" />
-              交互
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('build')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
-                mode === 'build'
-                  ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-xs'
-                  : 'text-[var(--ink-secondary)]'
-              }`}
-              title="左键放置选中的方块或封装芯片"
-            >
-              <Hammer className="h-3.5 w-3.5" />
-              搭建
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('delete')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
-                mode === 'delete'
-                  ? 'bg-[var(--accent-redstone)] text-white shadow-xs'
-                  : 'text-[var(--ink-secondary)]'
-              }`}
-              title="左键移除方块或芯片"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              拆除
-            </button>
-          </div>
+            <div className="h-9 w-[2px] rounded-full bg-[var(--border-hairline)]" />
 
-          {/* 朝向与镜像 */}
-          <div className="flex items-center gap-1 text-xs">
-            <button
-              type="button"
-              onClick={() => {
-                setFacing((f) => nextFacing(f));
-                setChipRotation((r) => (r + 1) % 4);
-              }}
-              title="旋转朝向 (快捷键 R)"
-              className="flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-elevated)] px-2 py-1 font-mono-num text-[11px] hover:border-[var(--accent-copper)]"
-            >
-              <RotateCw className="h-3 w-3" />
-              {facing[0]}
-            </button>
-            <button
-              type="button"
-              onClick={() => setChipMirrorX((m) => !m)}
-              title="水平镜像芯片 (快捷键 F)"
-              className={`rounded-lg border px-1.5 py-1 ${
-                chipMirrorX
-                  ? 'border-[var(--accent-copper)] bg-[var(--accent-copper-soft)] text-[var(--accent-copper)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] text-[var(--ink-secondary)]'
-              }`}
-            >
-              <FlipHorizontal2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
+            {/* 方块背包 + 芯片背包 */}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAllBlocks((s) => !s);
+                  setShowChipLibrary(false);
+                }}
+                title="打开全部 25 种红石方块背包"
+                className={`hotbar-slot ${showAllBlocks ? 'hotbar-slot-active' : ''}`}
+              >
+                <Backpack className="h-5 w-5 text-[var(--accent-amber)]" />
+                <span className="mt-0.5 text-[10px] font-semibold leading-none text-[var(--ink-secondary)]">
+                  方块
+                </span>
+              </button>
 
-          <div className="h-5 w-px bg-[var(--border-hairline)]" />
-
-          {/* 常用 1-9 方块快捷槽 */}
-          <div className="flex items-center gap-1">
-            {BLOCK_PALETTE.slice(0, 8).map((item, idx) => {
-              const active =
-                mode === 'build' && placement.kind === 'block' && placement.item.id === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setPlacement({ kind: 'block', item });
-                    setMode('build');
-                  }}
-                  className={`relative flex items-center gap-1 rounded-lg border px-2 py-1 text-xs transition ${
-                    active
-                      ? 'border-[var(--accent-redstone)] bg-[var(--accent-redstone-soft)] font-medium'
-                      : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] hover:border-[var(--border-strong)]'
-                  }`}
-                >
-                  <span
-                    className="h-2.5 w-2.5 rounded-xs border border-black/15"
-                    style={{ background: item.swatch }}
-                  />
-                  <span>{item.short}</span>
-                  <span className="font-mono-num text-[9px] text-[var(--ink-muted)]">{idx + 1}</span>
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              onClick={() => {
-                setShowAllBlocks((s) => !s);
-                setShowChipLibrary(false);
-              }}
-              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-inset)] px-2 py-1 text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-            >
-              {showAllBlocks ? '收起' : `更多 (${BLOCK_PALETTE.length})`}
-            </button>
-          </div>
-
-          {/* 封装芯片快捷库 + 分类抽屉入口 */}
-          {viewState && viewState.modules.length > 0 && (
-            <>
-              <div className="h-5 w-px bg-[var(--border-hairline)]" />
-              <div className="flex items-center gap-1">
-                {quickChips.map((mod) => {
-                  const active =
-                    mode === 'build' && placement.kind === 'chip' && placement.module.id === mod.id;
-                  return (
-                    <button
-                      key={mod.id}
-                      type="button"
-                      onClick={() => {
-                        setPlacement({ kind: 'chip', module: mod });
-                        setMode('build');
-                        setShowChipLibrary(false);
-                      }}
-                      title={`${mod.name} · ${formatChipPinsCompact(mod)}`}
-                      className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs transition ${
-                        active
-                          ? 'border-[var(--accent-copper)] bg-[var(--accent-copper)] font-medium text-white'
-                          : 'border-[var(--accent-copper)]/40 bg-[var(--accent-copper-soft)] text-[var(--accent-copper)] hover:border-[var(--accent-copper)]'
-                      }`}
-                    >
-                      <Cpu className="h-3 w-3" />
-                      <span>{getChipShortName(mod)}</span>
-                    </button>
-                  );
-                })}
+              {viewState && viewState.modules.length > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     setShowChipLibrary((s) => !s);
                     setShowAllBlocks(false);
                   }}
-                  className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                    showChipLibrary
-                      ? 'border-[var(--accent-copper)] bg-[var(--accent-copper)] text-white'
-                      : 'border-[var(--accent-copper)]/50 bg-[var(--surface-elevated)] text-[var(--accent-copper)] hover:bg-[var(--accent-copper-soft)]'
+                  title={`打开封装芯片背包（共 ${viewState.modules.length} 款标准与自定义芯片）`}
+                  className={`hotbar-slot relative ${
+                    showChipLibrary || (mode === 'build' && placement.kind === 'chip')
+                      ? 'hotbar-slot-chip-active'
+                      : 'hotbar-slot-chip'
                   }`}
                 >
-                  <Cpu className="h-3.5 w-3.5" />
-                  {showChipLibrary ? '收起芯片库' : `芯片库 (${viewState.modules.length})`}
+                  <span className="font-mono-num absolute top-0.5 right-1 rounded bg-black/20 px-1 text-[9px] font-bold leading-tight text-current">
+                    {viewState.modules.length}
+                  </span>
+                  <img src={chipIconUrl} alt="芯片背包" className="pixel-art h-7 w-7 mt-0.5" />
+                  <span className="text-[10px] font-semibold leading-none">
+                    {mode === 'build' && placement.kind === 'chip'
+                      ? getChipShortName(placement.module).slice(0, 4)
+                      : '芯片包'}
+                  </span>
                 </button>
-              </div>
-            </>
-          )}
-        </div>
-      </footer>
+              )}
+            </div>
+          </div>
+        </footer>
       )}
 
       {/* 轻量通知条 */}
@@ -1527,10 +1839,20 @@ export const App: React.FC = () => {
             encapStage === 'idle' ? 'bottom-24' : 'bottom-5'
           }`}
         >
-          <div className="rounded-full bg-[var(--ink-primary)] px-4 py-1.5 text-xs font-medium text-[#f7f4ee] shadow-lg">
+          <div className="rounded-xl border-2 border-[#3c342b] bg-[#252019] px-4 py-1.5 text-xs font-medium text-[#f8f2e7] shadow-lg">
             {toast}
           </div>
         </div>
+      )}
+
+      {/* 游戏世界卡片选择弹窗 */}
+      {showWorldPicker && (
+        <WorldPickerModal
+          presets={presets}
+          activePreset={activePreset}
+          onSelect={loadPreset}
+          onClose={() => setShowWorldPicker(false)}
+        />
       )}
 
       {/* 非遮挡 3D 框选引导条 & 交互式引脚配置抽屉 */}

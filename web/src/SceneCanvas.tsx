@@ -1,12 +1,14 @@
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { redstoneAudio } from './audio';
 import { getVoxelTextures, type VoxelTextures } from './textures';
 import {
   decodeWireMask,
   type BlockState,
   type ChipView,
   type Dir,
+  type FeedbackKind,
   type HorizontalDir,
   type InteractionMode,
   type PortDir,
@@ -24,6 +26,11 @@ export interface EncapPortMarker {
   dir: PortDir;
 }
 
+export interface FeedbackBatch {
+  nonce: number;
+  events: Array<{ pos: [number, number, number]; kind: FeedbackKind }>;
+}
+
 interface SceneCanvasProps {
   viewState: ViewState | null;
   mode: InteractionMode;
@@ -39,12 +46,16 @@ interface SceneCanvasProps {
   encapPorts: EncapPortMarker[];
   highlightedPortIdx: number | null;
   cameraResetNonce: number;
+  feedbackBatch?: FeedbackBatch | null;
+  drillRequest?: { nonce: number; chipId: number } | null;
+  lastPlacedEvent?: { nonce: number; pos: [number, number, number] } | null;
   onBlockInteract: (pos: [number, number, number]) => void;
   onBlockPlace: (pos: [number, number, number]) => void;
   onBlockDelete: (pos: [number, number, number]) => void;
   onBlockSelect: (pos: [number, number, number] | null, chipId: number | null) => void;
   onChipDrillIn: (chipId: number) => void;
   onChipRemove: (chipId: number) => void;
+  onSkyExitChip?: () => void;
   onBoxSelectChange: (box: { min: [number, number, number]; max: [number, number, number] }) => void;
   onPickPortBlock: (pos: [number, number, number]) => void;
 }
@@ -56,6 +67,15 @@ const DIR_VEC: Record<Dir, [number, number, number]> = {
   Up: [0, 1, 0],
   North: [0, 0, -1],
   South: [0, 0, 1],
+};
+
+const DIR_CN_SHORT: Record<Dir, string> = {
+  West: '西',
+  East: '东',
+  North: '北',
+  South: '南',
+  Up: '顶',
+  Down: '底',
 };
 
 function horizYaw(h: HorizontalDir): number {
@@ -97,6 +117,20 @@ function wirePowerColor(power: number): THREE.Color {
   return new THREE.Color(r, g, b);
 }
 
+function easeOutCubic(t: number): number {
+  return 1 - Math.pow(1 - t, 3);
+}
+
+function easeInCubic(t: number): number {
+  return t * t * t;
+}
+
+function easeOutBack(t: number): number {
+  const c1 = 1.35;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+}
+
 function makeChipLabelTexture(title: string, subtitle: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
@@ -109,7 +143,7 @@ function makeChipLabelTexture(title: string, subtitle: string): THREE.CanvasText
   ctx.strokeRect(5, 5, 246, 86);
 
   ctx.fillStyle = '#f7f3eb';
-  ctx.font = 'bold 28px "Space Grotesk", sans-serif';
+  ctx.font = 'bold 28px "Space Grotesk", "PingFang SC", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(title.slice(0, 14), 128, 38);
@@ -119,6 +153,79 @@ function makeChipLabelTexture(title: string, subtitle: string): THREE.CanvasText
   ctx.fillText(subtitle.slice(0, 18), 128, 70);
 
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function makePortPlaqueTexture(
+  label: string,
+  bg: string,
+  border: string,
+  textColor: string,
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 68;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 256, 68);
+
+  const r = 14;
+  ctx.fillStyle = border;
+  ctx.beginPath();
+  ctx.roundRect(4, 8, 248, 56, r);
+  ctx.fill();
+
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.roundRect(4, 4, 248, 54, r);
+  ctx.fill();
+
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  ctx.fillStyle = textColor;
+  ctx.font = 'bold 24px "JetBrains Mono", "PingFang SC", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label.slice(0, 16), 128, 32);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function makeNoteSpriteTexture(note: number): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
+  // 标准 Minecraft 音符盒按音高从青绿 -> 蓝 -> 紫 -> 红 -> 金黄循环着色
+  const hue = (120 + (note / 24) * 280) % 360;
+  const fill = `hsl(${hue}, 86%, 58%)`;
+  const stroke = `hsl(${hue}, 70%, 26%)`;
+
+  // 像素八分音符图形
+  const px = 4;
+  const drawRect = (gx: number, gy: number, gw: number, gh: number, col: string) => {
+    ctx.fillStyle = col;
+    ctx.fillRect(gx * px, gy * px, gw * px, gh * px);
+  };
+  // 描边阴影
+  drawRect(4, 9, 5, 4, stroke);
+  drawRect(8, 2, 2, 10, stroke);
+  drawRect(9, 2, 4, 3, stroke);
+  // 主体高光色
+  drawRect(4, 10, 4, 3, fill);
+  drawRect(8, 3, 1.5, 8, fill);
+  drawRect(9, 3, 3.5, 2, fill);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
@@ -147,6 +254,7 @@ const GEO_HOPPER_MID = new THREE.BoxGeometry(0.54, 0.32, 0.54);
 const GEO_HOPPER_SPOUT = new THREE.BoxGeometry(0.28, 0.28, 0.34);
 const GEO_DROPPED = new THREE.BoxGeometry(0.28, 0.28, 0.28);
 const GEO_PIN_PAD = new THREE.BoxGeometry(0.32, 0.08, 0.32);
+const GEO_PARTICLE_CUBE = new THREE.BoxGeometry(0.14, 0.14, 0.14);
 
 interface MaterialBank {
   stone: THREE.MeshStandardMaterial;
@@ -230,7 +338,7 @@ function createMaterialBank(tex: VoxelTextures): MaterialBank {
     lampOn: new THREE.MeshStandardMaterial({
       map: tex.lampOn,
       emissive: new THREE.Color('#ffbe45'),
-      emissiveIntensity: 0.75,
+      emissiveIntensity: 0.78,
       roughness: 0.35,
     }),
     copperOff: new THREE.MeshStandardMaterial({ map: tex.copperOff, roughness: 0.52, metalness: 0.22 }),
@@ -384,7 +492,6 @@ function buildBlockObject(
   if ('Observer' in state) {
     const sideMat = mats.pistonSide;
     const backMat = state.Observer.powered ? mats.torchLit : mats.observerBack;
-    // BoxGeometry faces: +X, -X, +Y, -Y, +Z, -Z -> orient +Y as facing!
     const faceMats = [sideMat, sideMat, mats.observerFace, backMat, sideMat, sideMat];
     const m = addMesh(GEO_CUBE, faceMats);
     m.quaternion.copy(dirToQuatFromUp(state.Observer.facing));
@@ -456,13 +563,11 @@ function buildBlockObject(
     sub.add(base);
 
     const tMat = powered ? mats.torchLit : mats.torchDim;
-    // 前方固定火把 (-Z 为输出朝向 North)
     const front = new THREE.Mesh(GEO_TORCH_HEAD, tMat);
     front.position.set(0, -0.24, -0.32);
     front.userData = tagUserData;
     sub.add(front);
 
-    // 后方可调档位火把 (delay 1..=4)
     const zOffset = -0.08 + (delay - 1) * 0.14;
     if (locked) {
       const bar = new THREE.Mesh(GEO_LOCK_BAR, mats.diodeLock);
@@ -663,18 +768,16 @@ function buildChipObject(
   group.add(body);
 
   if (isSelected) {
-    const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(rw + 0.03, rh + 0.03, rd + 0.03));
+    const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(rw + 0.05, rh + 0.05, rd + 0.05));
     const line = new THREE.LineSegments(
       edges,
-      new THREE.LineBasicMaterial({ color: '#d4a656' }),
+      new THREE.LineBasicMaterial({ color: '#f3b749' }),
     );
     line.position.set(cx, cy, cz);
-    // 装饰性选中线框绝不拦截射线拾取（否则双击第 2 下会命中线框导致无法钻入）
     line.raycast = () => {};
     group.add(line);
   }
 
-  // 渲染芯片 6 个外表面上的所有红石/物品引脚焊盘
   for (const port of chip.ports) {
     const [dx, dy, dz] = DIR_VEC[port.outer_face];
     const px = port.world_pos[0] + dx * 0.49;
@@ -696,6 +799,37 @@ function buildChipObject(
   return group;
 }
 
+interface ActiveParticle {
+  obj: THREE.Object3D;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  life: number;
+  swayPhase: number;
+  swayAmp: number;
+  baseScale: number;
+  isSprite: boolean;
+}
+
+interface LidBurstVfx {
+  lidMesh: THREE.Mesh;
+  haloLine: THREE.LineSegments;
+  startY: number;
+  startTime: number;
+  duration: number;
+}
+
+interface CameraTween {
+  startPos: THREE.Vector3;
+  endPos: THREE.Vector3;
+  startTarget: THREE.Vector3;
+  endTarget: THREE.Vector3;
+  startTime: number;
+  duration: number;
+  easing: 'out' | 'in';
+}
+
 export const SceneCanvas: React.FC<SceneCanvasProps> = ({
   viewState,
   mode,
@@ -711,12 +845,16 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
   encapPorts,
   highlightedPortIdx,
   cameraResetNonce,
+  feedbackBatch,
+  drillRequest,
+  lastPlacedEvent,
   onBlockInteract,
   onBlockPlace,
   onBlockDelete,
   onBlockSelect,
   onChipDrillIn,
   onChipRemove,
+  onSkyExitChip,
   onBoxSelectChange,
   onPickPortBlock,
 }) => {
@@ -724,14 +862,41 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
+  const stagePivotRef = useRef<THREE.Group | null>(null);
+  const islandGroupRef = useRef<THREE.Group | null>(null);
   const worldGroupRef = useRef<THREE.Group | null>(null);
   const overlayGroupRef = useRef<THREE.Group | null>(null);
+  const vfxGroupRef = useRef<THREE.Group | null>(null);
+  const cloudsGroupRef = useRef<THREE.Group | null>(null);
   const ghostMeshRef = useRef<THREE.Mesh | null>(null);
+  const chipHoverWireRef = useRef<THREE.LineSegments | null>(null);
   const matsRef = useRef<MaterialBank | null>(null);
-  const labelTexCacheRef = useRef<Map<string, THREE.CanvasTexture>>(new Map());
-  const hoveredCellRef = useRef<{ hitPos: [number, number, number]; placePos: [number, number, number]; chipId: number | null } | null>(null);
+  const skyUniformsRef = useRef<{
+    uTop: { value: THREE.Color };
+    uMid: { value: THREE.Color };
+    uBottom: { value: THREE.Color };
+  } | null>(null);
 
-  // 最新回调函数与状态存入 ref 避免重绑指针事件
+  const labelTexCacheRef = useRef<Map<string, THREE.CanvasTexture>>(new Map());
+  const plaqueTexCacheRef = useRef<Map<string, THREE.CanvasTexture>>(new Map());
+  const noteTexCacheRef = useRef<Map<number, THREE.CanvasTexture>>(new Map());
+  const islandKeyRef = useRef<string>('');
+
+  const particlesRef = useRef<ActiveParticle[]>([]);
+  const lidVfxRef = useRef<LidBurstVfx[]>([]);
+  const camTweenRef = useRef<CameraTween | null>(null);
+  const cameraHistoryRef = useRef<Array<{ pos: THREE.Vector3; target: THREE.Vector3 }>>([]);
+  const stageUnfoldRef = useRef<{ startTime: number; duration: number; fromScale: number } | null>(
+    null,
+  );
+  const popInBlockRef = useRef<{ posKey: string; startTime: number; obj: THREE.Object3D | null }>({
+    posKey: '',
+    startTime: 0,
+    obj: null,
+  });
+  const pendingDrillTimerRef = useRef<number | null>(null);
+  const prevPathLenRef = useRef<number>(0);
+
   const propsRef = useRef({
     viewState,
     mode,
@@ -747,6 +912,7 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     onBlockSelect,
     onChipDrillIn,
     onChipRemove,
+    onSkyExitChip,
     onBoxSelectChange,
     onPickPortBlock,
   });
@@ -765,11 +931,226 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     onBlockSelect,
     onChipDrillIn,
     onChipRemove,
+    onSkyExitChip,
     onBoxSelectChange,
     onPickPortBlock,
   };
 
-  // 进入 3D 框选阶段时把左键让给框选拖拽，右键无缝负责旋转镜头
+  // 启动丝滑芯片开盖 + 镜头俯冲钻入转场
+  const startAnimatedDrillRef = useRef<(chipId: number) => void>(() => {});
+  startAnimatedDrillRef.current = (chipId: number) => {
+    const p = propsRef.current;
+    const vs = p.viewState;
+    const cam = cameraRef.current;
+    const ctrl = controlsRef.current;
+    const vfxGroup = vfxGroupRef.current;
+    if (!vs || !cam || !ctrl) {
+      p.onChipDrillIn(chipId);
+      return;
+    }
+    const chip = vs.chips.find((c) => c.id === chipId);
+    if (!chip || chip.is_native) {
+      p.onChipDrillIn(chipId);
+      return;
+    }
+
+    // 取消可能重叠的待定钻入
+    if (pendingDrillTimerRef.current !== null) {
+      window.clearTimeout(pendingDrillTimerRef.current);
+      pendingDrillTimerRef.current = null;
+    }
+
+    // 保存父世界镜头，退出芯片时无缝拉回原视角
+    cameraHistoryRef.current.push({
+      pos: cam.position.clone(),
+      target: ctrl.target.clone(),
+    });
+
+    const [rw, rh, rd] = chip.rotated_size;
+    const cx = chip.origin[0] + (rw - 1) / 2;
+    const cy = chip.origin[1] + (rh - 1) / 2;
+    const cz = chip.origin[2] + (rd - 1) / 2;
+
+    redstoneAudio.playChipOpen();
+
+    // 生成 3D 芯片铜盖上浮开盖 + 金框扩散特效
+    if (vfxGroup) {
+      const lidMat = new THREE.MeshBasicMaterial({
+        color: '#e2b660',
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      });
+      const lidMesh = new THREE.Mesh(new THREE.BoxGeometry(rw, 0.14, rd), lidMat);
+      lidMesh.position.set(cx, cy + rh / 2 + 0.04, cz);
+      lidMesh.raycast = () => {};
+      vfxGroup.add(lidMesh);
+
+      const haloMat = new THREE.LineBasicMaterial({
+        color: '#f7c865',
+        transparent: true,
+        opacity: 0.95,
+      });
+      const haloLine = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(rw + 0.12, rh + 0.12, rd + 0.12)),
+        haloMat,
+      );
+      haloLine.position.set(cx, cy, cz);
+      haloLine.raycast = () => {};
+      vfxGroup.add(haloLine);
+
+      lidVfxRef.current.push({
+        lidMesh,
+        haloLine,
+        startY: cy + rh / 2 + 0.04,
+        startTime: performance.now(),
+        duration: 320,
+      });
+    }
+
+    // 镜头沿当前视线方向平滑俯冲进芯片中心
+    const chipCenter = new THREE.Vector3(cx, cy, cz);
+    const dirToCam = cam.position.clone().sub(chipCenter).normalize();
+    const divePos = chipCenter
+      .clone()
+      .addScaledVector(dirToCam, Math.max(2.6, Math.max(rw, rd) * 1.15))
+      .add(new THREE.Vector3(0, 1.3, 0));
+
+    camTweenRef.current = {
+      startPos: cam.position.clone(),
+      endPos: divePos,
+      startTarget: ctrl.target.clone(),
+      endTarget: chipCenter,
+      startTime: performance.now(),
+      duration: 240,
+      easing: 'in',
+    };
+
+    pendingDrillTimerRef.current = window.setTimeout(() => {
+      pendingDrillTimerRef.current = null;
+      stageUnfoldRef.current = {
+        startTime: performance.now(),
+        duration: 340,
+        fromScale: 0.45,
+      };
+      propsRef.current.onChipDrillIn(chipId);
+    }, 210);
+  };
+
+  // 响应右侧检视器「钻入芯片内部」按钮，复用同一套丝滑开盖俯冲动画
+  useEffect(() => {
+    if (!drillRequest) return;
+    startAnimatedDrillRef.current(drillRequest.chipId);
+  }, [drillRequest]);
+
+  // 响应摆放方块事件，触发短促弹性弹出动效
+  useEffect(() => {
+    if (!lastPlacedEvent) return;
+    popInBlockRef.current = {
+      posKey: lastPlacedEvent.pos.join(','),
+      startTime: performance.now(),
+      obj: null,
+    };
+  }, [lastPlacedEvent]);
+
+  // 响应实时反馈事件流，发射 3D 音符 / 活塞尘埃 / 红石火花粒子
+  useEffect(() => {
+    if (!feedbackBatch || feedbackBatch.events.length === 0) return;
+    const vfx = vfxGroupRef.current;
+    if (!vfx) return;
+
+    const spawnNote = (pos: [number, number, number], note: number) => {
+      if (particlesRef.current.length >= 64) return;
+      let tex = noteTexCacheRef.current.get(note);
+      if (!tex) {
+        tex = makeNoteSpriteTexture(note);
+        noteTexCacheRef.current.set(note, tex);
+      }
+      const mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        opacity: 1,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.position.set(
+        pos[0] + (Math.random() - 0.5) * 0.28,
+        pos[1] + 0.8,
+        pos[2] + (Math.random() - 0.5) * 0.28,
+      );
+      sprite.scale.set(0.86, 0.86, 1);
+      sprite.raycast = () => {};
+      vfx.add(sprite);
+      particlesRef.current.push({
+        obj: sprite,
+        vx: (Math.random() - 0.5) * 0.26,
+        vy: 1.75 + Math.random() * 0.4,
+        vz: (Math.random() - 0.5) * 0.26,
+        age: 0,
+        life: 1.05,
+        swayPhase: Math.random() * Math.PI * 2,
+        swayAmp: 0.26,
+        baseScale: 0.86,
+        isSprite: true,
+      });
+    };
+
+    const spawnVoxelSparks = (
+      pos: [number, number, number],
+      color: string,
+      count: number,
+      speed: number,
+      life: number,
+      scale = 1,
+    ) => {
+      for (let i = 0; i < count; i++) {
+        if (particlesRef.current.length >= 64) break;
+        const mat = new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.92,
+        });
+        const m = new THREE.Mesh(GEO_PARTICLE_CUBE, mat);
+        m.position.set(
+          pos[0] + (Math.random() - 0.5) * 0.6,
+          pos[1] + 0.25 + Math.random() * 0.3,
+          pos[2] + (Math.random() - 0.5) * 0.6,
+        );
+        m.scale.setScalar(scale);
+        m.raycast = () => {};
+        vfx.add(m);
+        particlesRef.current.push({
+          obj: m,
+          vx: (Math.random() - 0.5) * speed,
+          vy: 0.7 + Math.random() * speed,
+          vz: (Math.random() - 0.5) * speed,
+          age: 0,
+          life,
+          swayPhase: 0,
+          swayAmp: 0,
+          baseScale: scale,
+          isSprite: false,
+        });
+      }
+    };
+
+    for (const ev of feedbackBatch.events) {
+      const k = ev.kind;
+      if (k === 'TorchBurnedOut') {
+        spawnVoxelSparks(ev.pos, '#4c4944', 5, 1.0, 0.55, 1.1);
+      } else if ('NotePlayed' in k) {
+        spawnNote(ev.pos, k.NotePlayed.note);
+      } else if ('PistonExtended' in k || 'PistonRetracted' in k) {
+        spawnVoxelSparks(ev.pos, '#f1e7d5', 4, 1.3, 0.42, 0.95);
+      } else if ('SwitchToggled' in k) {
+        spawnVoxelSparks(ev.pos, k.SwitchToggled.on ? '#ff4a3b' : '#b8b0a3', 3, 1.0, 0.32, 0.68);
+      } else if ('DropperFired' in k) {
+        spawnVoxelSparks(ev.pos, k.DropperFired.empty ? '#8c867c' : '#f4c552', 4, 1.1, 0.42, 0.85);
+      }
+    }
+  }, [feedbackBatch]);
+
+  // 框选阶段切换左键拖拽 / 右键旋转
   useEffect(() => {
     const ctrl = controlsRef.current;
     if (!ctrl) return;
@@ -788,15 +1169,52 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     }
   }, [encapStage]);
 
-  // 初始化 Three.js 场景与日光工坊环境
+  // 初始化 Three.js 暖阳浮空工坊世界
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#e8edf0');
-    scene.fog = new THREE.Fog('#e8edf0', 52, 130);
+    scene.fog = new THREE.Fog('#c6e5f8', 70, 175);
     sceneRef.current = scene;
+
+    // 浮空岛晴空渐变穹顶（俯瞰岛屿四周呈通透天蓝至云海薄雾，进入芯片切青铜腔体氛围）
+    const skyUniforms = {
+      uTop: { value: new THREE.Color('#4a9be3') },
+      uMid: { value: new THREE.Color('#9cd4f7') },
+      uBottom: { value: new THREE.Color('#d8eefb') },
+    };
+    skyUniformsRef.current = skyUniforms;
+
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: skyUniforms,
+      vertexShader: `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uTop;
+        uniform vec3 uMid;
+        uniform vec3 uBottom;
+        varying vec3 vWorldPos;
+        void main() {
+          float h = normalize(vWorldPos).y;
+          vec3 col = h >= -0.15
+            ? mix(uMid, uTop, pow(clamp((h + 0.15) / 1.15, 0.0, 1.0), 0.7))
+            : mix(uMid, uBottom, clamp((-h - 0.15) * 1.4, 0.0, 1.0));
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(180, 24, 16), skyMat);
+    skyDome.raycast = () => {};
+    scene.add(skyDome);
 
     const camera = new THREE.PerspectiveCamera(
       40,
@@ -813,12 +1231,12 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.06;
+    renderer.toneMappingExposure = 1.08;
     container.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
+    controls.dampingFactor = 0.085;
     controls.maxPolarAngle = Math.PI / 2 - 0.04;
     controls.minDistance = 4;
     controls.maxDistance = 85;
@@ -826,17 +1244,23 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     controls.update();
     controlsRef.current = controls;
 
-    // 柔和日光工坊三点布光
-    const hemi = new THREE.HemisphereLight('#f8fbff', '#d4cab8', 0.85);
+    // 玩家手动拖动镜头时立即让出控制权，绝不跟手抢镜头
+    const onControlStart = () => {
+      camTweenRef.current = null;
+    };
+    controls.addEventListener('start', onControlStart);
+
+    // 暖阳浮空工坊三点布光
+    const hemi = new THREE.HemisphereLight('#f2f9ff', '#c9baa0', 0.92);
     scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight('#fffaf0', 1.35);
-    sun.position.set(22, 34, 18);
+    const sun = new THREE.DirectionalLight('#fff7e6', 1.42);
+    sun.position.set(24, 38, 20);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
     sun.shadow.camera.near = 2;
-    sun.shadow.camera.far = 110;
-    const d = 32;
+    sun.shadow.camera.far = 115;
+    const d = 34;
     sun.shadow.camera.left = -d;
     sun.shadow.camera.right = d;
     sun.shadow.camera.top = d;
@@ -844,32 +1268,81 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     sun.shadow.bias = -0.0005;
     scene.add(sun);
 
-    const rim = new THREE.DirectionalLight('#c9e4de', 0.35);
-    rim.position.set(-18, 14, -20);
+    const rim = new THREE.DirectionalLight('#b9e4f0', 0.4);
+    rim.position.set(-20, 14, -22);
     scene.add(rim);
 
-    // 淡色制图桌面底座网格
-    const grid = new THREE.GridHelper(64, 64, '#bfb6a6', '#d6cfc2');
-    grid.position.y = -0.505;
-    scene.add(grid);
+    // 环绕浮空岛的飘动体素云海（含低空云层，默认俯视角也能清晰看到白云从浮岛旁飘过）
+    const cloudsGroup = new THREE.Group();
+    const cloudMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      roughness: 0.92,
+      metalness: 0,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const cloudSpecs = [
+      // 环绕浮岛周围与下方的云海层（俯视角开屏即可见）
+      { x: -18, y: -4.5, z: -14, s: 1.05 },
+      { x: 24, y: -5.5, z: -12, s: 1.15 },
+      { x: -14, y: -6.0, z: 22, s: 1.1 },
+      { x: 22, y: -4.2, z: 20, s: 0.95 },
+      { x: 4, y: -7.5, z: -24, s: 1.3 },
+      { x: -28, y: -3.5, z: 4, s: 1.15 },
+      // 远空高层白云
+      { x: -34, y: 12, z: -28, s: 1.25 },
+      { x: 22, y: 14, z: -34, s: 1.4 },
+      { x: 42, y: 10, z: -8, s: 1.1 },
+      { x: -32, y: 11, z: 28, s: 1.3 },
+    ];
+    for (const spec of cloudSpecs) {
+      const c = new THREE.Group();
+      const b1 = new THREE.Mesh(new THREE.BoxGeometry(6.5, 1.3, 3.6), cloudMat);
+      const b2 = new THREE.Mesh(new THREE.BoxGeometry(3.8, 1.4, 2.8), cloudMat);
+      b2.position.set(1.2, 0.75, 0.2);
+      const b3 = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.0, 2.5), cloudMat);
+      b3.position.set(-2.1, 0.35, -0.4);
+      b1.raycast = () => {};
+      b2.raycast = () => {};
+      b3.raycast = () => {};
+      c.add(b1, b2, b3);
+      c.position.set(spec.x, spec.y, spec.z);
+      c.scale.setScalar(spec.s);
+      cloudsGroup.add(c);
+    }
+    scene.add(cloudsGroup);
+    cloudsGroupRef.current = cloudsGroup;
 
+    // 不可见地面拾取平面（仅用于建筑摆放与拖拽框选射线检测，不再渲染冰冷网格）
     const groundPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(128, 128),
-      new THREE.ShadowMaterial({ opacity: 0.14 }),
+      new THREE.MeshBasicMaterial({ visible: false }),
     );
     groundPlane.rotation.x = -Math.PI / 2;
     groundPlane.position.y = -0.504;
-    groundPlane.receiveShadow = true;
     groundPlane.userData = { isGround: true };
     scene.add(groundPlane);
 
+    // 舞台根容器（用于芯片展开/收缩平滑缩放动效）
+    const stagePivot = new THREE.Group();
+    scene.add(stagePivot);
+    stagePivotRef.current = stagePivot;
+
+    const islandGroup = new THREE.Group();
+    stagePivot.add(islandGroup);
+    islandGroupRef.current = islandGroup;
+
     const worldGroup = new THREE.Group();
-    scene.add(worldGroup);
+    stagePivot.add(worldGroup);
     worldGroupRef.current = worldGroup;
 
     const overlayGroup = new THREE.Group();
-    scene.add(overlayGroup);
+    stagePivot.add(overlayGroup);
     overlayGroupRef.current = overlayGroup;
+
+    const vfxGroup = new THREE.Group();
+    scene.add(vfxGroup);
+    vfxGroupRef.current = vfxGroup;
 
     const ghost = new THREE.Mesh(
       new THREE.BoxGeometry(1.02, 1.02, 1.02),
@@ -881,18 +1354,30 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
       }),
     );
     ghost.visible = false;
+    ghost.raycast = () => {};
     scene.add(ghost);
     ghostMeshRef.current = ghost;
 
+    // 悬停封装芯片时的柔和暖金外框提示（可双击钻入）
+    const hoverWire = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(1.06, 1.06, 1.06)),
+      new THREE.LineBasicMaterial({ color: '#ffcf66', transparent: true, opacity: 0.92 }),
+    );
+    hoverWire.visible = false;
+    hoverWire.raycast = () => {};
+    scene.add(hoverWire);
+    chipHoverWireRef.current = hoverWire;
+
     matsRef.current = createMaterialBank(getVoxelTextures());
 
-    // 射线拾取与鼠标交互（含 3D 拖拽框选与引脚点选）
+    // 射线拾取与鼠标交互
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let pointerDownPos = { x: 0, y: 0 };
     let dragAnchor: [number, number, number] | null = null;
     let dragPlaneY = 0;
     let lastChipClick: { chipId: number; time: number; x: number; y: number } | null = null;
+    let lastSkyClick: { time: number; x: number; y: number } | null = null;
     let lastDrillTime = 0;
 
     const raycastPlaneAtY = (clientX: number, clientY: number, yLevel: number): [number, number, number] | null => {
@@ -947,13 +1432,15 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
       return { min: [minX, Math.max(0, minY), minZ], max: [maxX, Math.max(1, maxY), maxZ] };
     };
 
-    const pickTarget = (clientX: number, clientY: number) => {
+    const pickTarget = (clientX: number, clientY: number, includeGround = true) => {
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
 
-      const candidates: THREE.Object3D[] = [...worldGroup.children, groundPlane];
+      const candidates: THREE.Object3D[] = includeGround
+        ? [...worldGroup.children, groundPlane]
+        : [...worldGroup.children];
       const hits = raycaster.intersectObjects(candidates, true);
       const hit = hits.find((h) => {
         if (!(h.object instanceof THREE.Mesh)) return false;
@@ -997,7 +1484,6 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     const handlePointerMove = (e: PointerEvent) => {
       const p = propsRef.current;
 
-      // 3D 框选拖拽中：实时更新选区包围盒
       if (p.encapStage === 'selecting' && dragAnchor) {
         const picked = pickTarget(e.clientX, e.clientY);
         const cur =
@@ -1011,9 +1497,32 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
       }
 
       const picked = pickTarget(e.clientX, e.clientY);
-      hoveredCellRef.current = picked;
       const g = ghostMeshRef.current;
-      if (!g) return;
+      const hw = chipHoverWireRef.current;
+      if (!g || !hw) return;
+
+      // 悬停芯片时渲染暖金呼吸边框提示可双击进入
+      if (p.encapStage === 'idle' && p.mode === 'interact' && picked?.chipId != null && p.viewState) {
+        const chip = p.viewState.chips.find((c) => c.id === picked.chipId);
+        if (chip) {
+          const [rw, rh, rd] = chip.rotated_size;
+          hw.visible = true;
+          hw.scale.set(rw, rh, rd);
+          hw.position.set(
+            chip.origin[0] + (rw - 1) / 2,
+            chip.origin[1] + (rh - 1) / 2,
+            chip.origin[2] + (rd - 1) / 2,
+          );
+          renderer.domElement.style.cursor = 'pointer';
+        } else {
+          hw.visible = false;
+          renderer.domElement.style.cursor = '';
+        }
+      } else {
+        hw.visible = false;
+        renderer.domElement.style.cursor = '';
+      }
+
       if (!picked) {
         g.visible = false;
         return;
@@ -1099,7 +1608,7 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
           try {
             renderer.domElement.setPointerCapture(e.pointerId);
           } catch {
-            // 部分合成鼠标事件无有效 pointerId，忽略即可
+            // 忽略合成鼠标事件无 pointerId
           }
           p.onBoxSelectChange(computeAutoYBox(startCell, startCell));
         }
@@ -1134,7 +1643,9 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
 
       const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (dist > 6 || e.button !== 0) return;
-      const picked = pickTarget(e.clientX, e.clientY);
+
+      const worldHit = pickTarget(e.clientX, e.clientY, false);
+      const picked = worldHit ?? pickTarget(e.clientX, e.clientY, true);
 
       if (p.encapStage === 'picking_ports') {
         if (picked && picked.hitPos[1] >= 0) {
@@ -1142,6 +1653,30 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
         }
         return;
       }
+
+      // 在芯片内部视角中，双击芯片外侧空白处/天空可丝滑退回父世界
+      if (p.mode === 'interact' && !worldHit) {
+        lastChipClick = null;
+        const now = performance.now();
+        if (
+          p.viewState &&
+          p.viewState.path.length > 0 &&
+          p.onSkyExitChip &&
+          lastSkyClick &&
+          now - lastSkyClick.time < 420 &&
+          Math.hypot(e.clientX - lastSkyClick.x, e.clientY - lastSkyClick.y) < 22
+        ) {
+          lastSkyClick = null;
+          lastDrillTime = now;
+          p.onSkyExitChip();
+          return;
+        }
+        lastSkyClick = { time: now, x: e.clientX, y: e.clientY };
+        p.onBlockSelect(null, null);
+        return;
+      }
+
+      lastSkyClick = null;
 
       if (!picked) {
         p.onBlockSelect(null, null);
@@ -1159,7 +1694,7 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
           ) {
             lastChipClick = null;
             lastDrillTime = now;
-            p.onChipDrillIn(picked.chipId);
+            startAnimatedDrillRef.current(picked.chipId);
             return;
           }
           lastChipClick = { chipId: picked.chipId, time: now, x: e.clientX, y: e.clientY };
@@ -1183,13 +1718,20 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     };
 
     const handleDblClick = (e: MouseEvent) => {
-      if (propsRef.current.encapStage !== 'idle') return;
-      if (performance.now() - lastDrillTime < 450) return;
-      const picked = pickTarget(e.clientX, e.clientY);
-      if (picked && picked.chipId !== null) {
+      const p = propsRef.current;
+      if (p.encapStage !== 'idle') return;
+      if (performance.now() - lastDrillTime < 480) return;
+      const worldHit = pickTarget(e.clientX, e.clientY, false);
+      if (worldHit && worldHit.chipId !== null) {
         lastChipClick = null;
         lastDrillTime = performance.now();
-        propsRef.current.onChipDrillIn(picked.chipId);
+        startAnimatedDrillRef.current(worldHit.chipId);
+        return;
+      }
+      if (!worldHit && p.mode === 'interact' && p.viewState && p.viewState.path.length > 0 && p.onSkyExitChip) {
+        lastSkyClick = null;
+        lastDrillTime = performance.now();
+        p.onSkyExitChip();
       }
     };
 
@@ -1208,9 +1750,187 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     };
     window.addEventListener('resize', onResize);
 
+    // 预分配目标天空色，用于 60fps 平滑渐变切换（顶层晴空云海 <-> 芯片腔体青铜夜光）
+    const outTop = new THREE.Color('#4a9be3');
+    const outMid = new THREE.Color('#9cd4f7');
+    const outBot = new THREE.Color('#d8eefb');
+    const outFog = new THREE.Color('#c6e5f8');
+
+    const inTop = new THREE.Color('#18302c');
+    const inMid = new THREE.Color('#274a44');
+    const inBot = new THREE.Color('#3f6e64');
+    const inFog = new THREE.Color('#2b4f48');
+
     let raf = 0;
+    let lastFrameMs = performance.now();
+    let ambientTimer = 0;
+
     const animate = () => {
       raf = requestAnimationFrame(animate);
+      const now = performance.now();
+      const dt = Math.min((now - lastFrameMs) / 1000, 0.06);
+      lastFrameMs = now;
+
+      const vs = propsRef.current.viewState;
+      const isInsideChip = (vs?.path.length ?? 0) > 0;
+
+      // 1. 天空与雾效平滑过渡
+      if (skyUniformsRef.current) {
+        skyUniformsRef.current.uTop.value.lerp(isInsideChip ? inTop : outTop, 0.08);
+        skyUniformsRef.current.uMid.value.lerp(isInsideChip ? inMid : outMid, 0.08);
+        skyUniformsRef.current.uBottom.value.lerp(isInsideChip ? inBot : outBot, 0.08);
+      }
+      if (scene.fog instanceof THREE.Fog) {
+        scene.fog.color.lerp(isInsideChip ? inFog : outFog, 0.08);
+      }
+
+      // 2. 蓝天白云缓慢飘动（芯片内部自动隐去）
+      if (cloudsGroupRef.current) {
+        cloudsGroupRef.current.visible = !isInsideChip;
+        if (!isInsideChip) {
+          for (const child of cloudsGroupRef.current.children) {
+            child.position.x += dt * 0.48;
+            if (child.position.x > 64) child.position.x = -64;
+          }
+        }
+      }
+
+      // 3. 镜头丝滑补间动画
+      const tween = camTweenRef.current;
+      if (tween) {
+        const rawT = Math.min(1, (now - tween.startTime) / tween.duration);
+        const k = tween.easing === 'in' ? easeInCubic(rawT) : easeOutCubic(rawT);
+        camera.position.lerpVectors(tween.startPos, tween.endPos, k);
+        controls.target.lerpVectors(tween.startTarget, tween.endTarget, k);
+        if (rawT >= 1) camTweenRef.current = null;
+      }
+
+      // 4. 芯片内部展开 / 退回缩放动效
+      const unfold = stageUnfoldRef.current;
+      if (unfold && stagePivotRef.current) {
+        const rawT = Math.min(1, (now - unfold.startTime) / unfold.duration);
+        const s = unfold.fromScale + (1 - unfold.fromScale) * easeOutBack(rawT);
+        stagePivotRef.current.scale.setScalar(s);
+        if (rawT >= 1) {
+          stagePivotRef.current.scale.setScalar(1);
+          stageUnfoldRef.current = null;
+        }
+      }
+
+      // 5. 新摆放方块弹性 pop-in 动效
+      const pop = popInBlockRef.current;
+      if (pop.obj) {
+        const rawT = Math.min(1, (now - pop.startTime) / 180);
+        const s = 0.45 + 0.55 * easeOutBack(rawT);
+        pop.obj.scale.setScalar(s);
+        if (rawT >= 1) {
+          pop.obj.scale.setScalar(1);
+          pop.obj = null;
+        }
+      }
+
+      // 6. 芯片开盖顶板与金框扩散特效更新
+      if (lidVfxRef.current.length > 0) {
+        const alive: LidBurstVfx[] = [];
+        for (const lv of lidVfxRef.current) {
+          const t = Math.min(1, (now - lv.startTime) / lv.duration);
+          const e = easeOutCubic(t);
+          lv.lidMesh.position.y = lv.startY + e * 1.8;
+          lv.lidMesh.rotation.x = e * 0.22;
+          (lv.lidMesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.88;
+          lv.haloLine.scale.setScalar(1 + e * 0.48);
+          (lv.haloLine.material as THREE.LineBasicMaterial).opacity = (1 - t) * 0.9;
+          if (t < 1) {
+            alive.push(lv);
+          } else {
+            vfxGroup.remove(lv.lidMesh);
+            vfxGroup.remove(lv.haloLine);
+            lv.lidMesh.geometry.dispose();
+            (lv.lidMesh.material as THREE.Material).dispose();
+            lv.haloLine.geometry.dispose();
+            (lv.haloLine.material as THREE.Material).dispose();
+          }
+        }
+        lidVfxRef.current = alive;
+      }
+
+      // 7. 粒子更新（彩色像素音符、红石微光、活塞尘埃）
+      if (particlesRef.current.length > 0) {
+        const nextParticles: ActiveParticle[] = [];
+        for (const pt of particlesRef.current) {
+          pt.age += dt;
+          if (pt.age >= pt.life) {
+            vfxGroup.remove(pt.obj);
+            if (pt.obj instanceof THREE.Sprite) {
+              pt.obj.material.dispose();
+            } else if (pt.obj instanceof THREE.Mesh) {
+              (pt.obj.material as THREE.Material).dispose();
+            }
+            continue;
+          }
+          const t = pt.age / pt.life;
+          pt.obj.position.x += (pt.vx + Math.sin(pt.age * 7 + pt.swayPhase) * pt.swayAmp) * dt;
+          pt.obj.position.y += pt.vy * dt;
+          pt.obj.position.z += pt.vz * dt;
+          pt.vy *= pt.isSprite ? 0.985 : 0.95;
+
+          const fade = t < 0.15 ? t / 0.15 : 1 - (t - 0.15) / 0.85;
+          if (pt.obj instanceof THREE.Sprite) {
+            pt.obj.material.opacity = Math.max(0, fade);
+            const s = pt.baseScale * (0.85 + Math.sin(Math.min(1, t * 2) * Math.PI * 0.5) * 0.3);
+            pt.obj.scale.set(s, s, 1);
+          } else if (pt.obj instanceof THREE.Mesh) {
+            (pt.obj.material as THREE.MeshBasicMaterial).opacity = Math.max(0, fade);
+            pt.obj.rotation.y += dt * 3;
+            pt.obj.scale.setScalar(pt.baseScale * (1 - t * 0.45));
+          }
+          nextParticles.push(pt);
+        }
+        particlesRef.current = nextParticles;
+      }
+
+      // 8. 柔和的活体红石微尘（每秒仅 2~3 颗，让亮起的火把与红石灯微微呼吸）
+      ambientTimer += dt;
+      if (ambientTimer > 0.36 && vs && particlesRef.current.length < 28) {
+        ambientTimer = 0;
+        const litSources = vs.blocks.filter(
+          (b) =>
+            typeof b.state === 'object' &&
+            (('RedstoneTorch' in b.state && b.state.RedstoneTorch.lit) ||
+              ('RedstoneLamp' in b.state && b.state.RedstoneLamp.lit)),
+        );
+        if (litSources.length > 0) {
+          const pick = litSources[Math.floor(Math.random() * litSources.length)];
+          const isLamp = typeof pick.state === 'object' && 'RedstoneLamp' in pick.state;
+          const mat = new THREE.MeshBasicMaterial({
+            color: isLamp ? '#ffe182' : '#ff4d3d',
+            transparent: true,
+            opacity: 0.75,
+          });
+          const m = new THREE.Mesh(GEO_PARTICLE_CUBE, mat);
+          m.position.set(
+            pick.pos[0] + (Math.random() - 0.5) * 0.5,
+            pick.pos[1] + 0.58,
+            pick.pos[2] + (Math.random() - 0.5) * 0.5,
+          );
+          m.scale.setScalar(0.55);
+          m.raycast = () => {};
+          vfxGroup.add(m);
+          particlesRef.current.push({
+            obj: m,
+            vx: (Math.random() - 0.5) * 0.14,
+            vy: 0.45 + Math.random() * 0.25,
+            vz: (Math.random() - 0.5) * 0.14,
+            age: 0,
+            life: 0.85,
+            swayPhase: 0,
+            swayAmp: 0,
+            baseScale: 0.55,
+            isSprite: false,
+          });
+        }
+      }
+
       controls.update();
       renderer.render(scene, camera);
     };
@@ -1218,6 +1938,10 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
 
     return () => {
       cancelAnimationFrame(raf);
+      if (pendingDrillTimerRef.current !== null) {
+        window.clearTimeout(pendingDrillTimerRef.current);
+      }
+      controls.removeEventListener('start', onControlStart);
       window.removeEventListener('resize', onResize);
       dom.removeEventListener('pointermove', handlePointerMove);
       dom.removeEventListener('pointerdown', handlePointerDown);
@@ -1230,50 +1954,179 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     };
   }, []);
 
-  // 切换预设或钻入/退出芯片子世界时自动居中对焦镜头
+  // 切换预设或钻入/退出芯片子世界时丝滑缓动对焦镜头（告别生硬瞬切！）
   useEffect(() => {
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
     if (!cam || !ctrl || !viewState) return;
+
+    const curPathLen = viewState.path.length;
+    const prevPathLen = prevPathLenRef.current;
+    prevPathLenRef.current = curPathLen;
+
+    // 退出芯片返回父世界：丝滑拉回进入前保存的精确镜头位置
+    if (curPathLen < prevPathLen) {
+      redstoneAudio.playChipClose();
+      const pops = prevPathLen - curPathLen;
+      let restored: { pos: THREE.Vector3; target: THREE.Vector3 } | undefined;
+      for (let i = 0; i < pops; i++) {
+        restored = cameraHistoryRef.current.pop();
+      }
+      stageUnfoldRef.current = {
+        startTime: performance.now(),
+        duration: 240,
+        fromScale: 1.07,
+      };
+      if (restored) {
+        camTweenRef.current = {
+          startPos: cam.position.clone(),
+          endPos: restored.pos,
+          startTarget: ctrl.target.clone(),
+          endTarget: restored.target,
+          startTime: performance.now(),
+          duration: 380,
+          easing: 'out',
+        };
+        return;
+      }
+    }
+
+    // 切预设时清空历史镜头栈
+    if (curPathLen === 0 && prevPathLen === 0) {
+      cameraHistoryRef.current = [];
+    }
+
     const pts: Array<[number, number, number]> = [
       ...viewState.blocks.map((b) => b.pos),
       ...viewState.chips.map((c) => c.origin),
     ];
+    let targetVec: THREE.Vector3;
+    let posVec: THREE.Vector3;
+
     if (pts.length === 0) {
-      ctrl.target.set(0, 0.5, 0);
-      cam.position.set(12, 13, 14);
+      targetVec = new THREE.Vector3(0, 0.5, 0);
+      posVec = new THREE.Vector3(12, 13, 14);
+    } else {
+      let minX = Infinity,
+        maxX = -Infinity,
+        minY = Infinity,
+        maxY = -Infinity,
+        minZ = Infinity,
+        maxZ = -Infinity;
+      for (const [x, y, z] of pts) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const cz = (minZ + maxZ) / 2;
+      const span = Math.max(maxX - minX, maxZ - minZ, maxY - minY, 6);
+      targetVec = new THREE.Vector3(cx, cy - 0.3, cz);
+      posVec = new THREE.Vector3(cx + span * 0.62, cy + span * 0.68 + 4.2, cz + span * 0.94);
+    }
+
+    // 初次加载直接对焦，其余切换一律平滑缓动
+    if (cameraResetNonce <= 1) {
+      ctrl.target.copy(targetVec);
+      cam.position.copy(posVec);
       ctrl.update();
-      return;
+    } else {
+      camTweenRef.current = {
+        startPos: cam.position.clone(),
+        endPos: posVec,
+        startTarget: ctrl.target.clone(),
+        endTarget: targetVec,
+        startTime: performance.now(),
+        duration: 420,
+        easing: 'out',
+      };
     }
-    let minX = Infinity,
-      maxX = -Infinity,
-      minY = Infinity,
-      maxY = -Infinity,
-      minZ = Infinity,
-      maxZ = -Infinity;
-    for (const [x, y, z] of pts) {
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-      if (z < minZ) minZ = z;
-      if (z > maxZ) maxZ = z;
-    }
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    const cz = (minZ + maxZ) / 2;
-    const span = Math.max(maxX - minX, maxZ - minZ, maxY - minY, 6);
-    ctrl.target.set(cx, cy, cz);
-    cam.position.set(cx + span * 0.42, cy + span * 0.78 + 4.5, cz + span * 0.68);
-    ctrl.update();
   }, [cameraResetNonce]);
 
-  // 根据最新的 Rust WASM ViewState 同步 3D 体素与封装芯片场景
+  // 同步 3D 场景：浮空岛底座 + 体素方块 + 封装芯片 + 芯片内部 3D 引脚浮标 + 框选与信标
   useEffect(() => {
+    const ig = islandGroupRef.current;
     const wg = worldGroupRef.current;
     const og = overlayGroupRef.current;
     const mats = matsRef.current;
-    if (!wg || !og || !mats || !viewState) return;
+    if (!ig || !wg || !og || !mats || !viewState) return;
+
+    const isInsideChip = viewState.path.length > 0;
+
+    // 0. 仅当世界范围或层级变化时重建浮空岛 / 芯片青铜腔体底座
+    const floorPts = viewState.blocks.filter((b) => b.pos[1] === 0).map((b) => b.pos);
+    const refPts =
+      floorPts.length > 0
+        ? floorPts
+        : [
+            ...viewState.blocks.map((b) => b.pos),
+            ...viewState.chips.map((c) => c.origin),
+          ];
+    let fMinX = -4,
+      fMaxX = 4,
+      fMinZ = -4,
+      fMaxZ = 4;
+    if (refPts.length > 0) {
+      fMinX = Math.min(...refPts.map((p) => p[0]));
+      fMaxX = Math.max(...refPts.map((p) => p[0]));
+      fMinZ = Math.min(...refPts.map((p) => p[2]));
+      fMaxZ = Math.max(...refPts.map((p) => p[2]));
+    }
+    const islandKey = `${isInsideChip ? 'chip' : 'world'}|${fMinX},${fMaxX},${fMinZ},${fMaxZ}`;
+    if (islandKeyRef.current !== islandKey) {
+      islandKeyRef.current = islandKey;
+      while (ig.children.length > 0) {
+        const ch = ig.children[0];
+        ig.remove(ch);
+        if (ch instanceof THREE.Mesh) {
+          ch.geometry.dispose();
+          if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
+          else ch.material.dispose();
+        }
+      }
+
+      const spanX = Math.max(5, fMaxX - fMinX + 1);
+      const spanZ = Math.max(5, fMaxZ - fMinZ + 1);
+      const midX = (fMinX + fMaxX) / 2;
+      const midZ = (fMinZ + fMaxZ) / 2;
+
+      const addSlab = (
+        w: number,
+        h: number,
+        d: number,
+        y: number,
+        color: string,
+        roughness = 0.86,
+        metalness = 0,
+      ) => {
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(Math.max(1.5, w), h, Math.max(1.5, d)),
+          new THREE.MeshStandardMaterial({ color, roughness, metalness }),
+        );
+        mesh.position.set(midX, y, midZ);
+        mesh.receiveShadow = true;
+        mesh.castShadow = true;
+        mesh.raycast = () => {};
+        ig.add(mesh);
+      };
+
+      if (isInsideChip) {
+        // 芯片内部：氧化铜青铜边框 + 深绿 PCB 底座，清晰区分内部子世界
+        addSlab(spanX + 0.8, 0.24, spanZ + 0.8, -0.63, '#cfa052', 0.42, 0.35);
+        addSlab(spanX + 0.45, 0.88, spanZ + 0.45, -1.19, '#1e3e38', 0.65, 0.12);
+        addSlab(spanX - 0.8, 0.56, spanZ - 0.8, -1.91, '#142b27', 0.72, 0.08);
+      } else {
+        // 顶层世界：暖阳浮空工坊草石底座
+        addSlab(spanX + 1.1, 0.34, spanZ + 1.1, -0.68, '#73b34f', 0.9);
+        addSlab(spanX + 0.7, 1.05, spanZ + 0.7, -1.37, '#9e7450', 0.92);
+        addSlab(spanX - 0.8, 1.1, spanZ - 0.8, -2.44, '#746f67', 0.9);
+        addSlab(spanX - 2.6, 0.75, spanZ - 2.6, -3.36, '#5c5852', 0.92);
+      }
+    }
 
     while (wg.children.length > 0) {
       wg.remove(wg.children[0]);
@@ -1282,11 +2135,75 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
       og.remove(og.children[0]);
     }
 
-    // 1. 普通体素方块
+    // 查当前所在芯片定义的端口元数据（用于内部 3D 引脚浮标名牌）
+    const activeCrumb =
+      isInsideChip && viewState.breadcrumbs.length > 0
+        ? viewState.breadcrumbs[viewState.breadcrumbs.length - 1]
+        : null;
+    const activeModuleDef = activeCrumb
+      ? viewState.modules.find((m) => m.id === activeCrumb.module_id) ?? null
+      : null;
+
+    const popKey = popInBlockRef.current.posKey;
+    const popRecent = popKey && performance.now() - popInBlockRef.current.startTime < 220;
+
+    // 1. 普通体素方块 + 芯片内部端口浮标
     for (const entry of viewState.blocks) {
       if (maxLayerY !== null && entry.pos[1] > maxLayerY) continue;
       const obj = buildBlockObject(entry.state, entry.pos, mats, { blockPos: entry.pos });
-      if (obj) wg.add(obj);
+      if (obj) {
+        if (popRecent && entry.pos.join(',') === popKey) {
+          popInBlockRef.current.obj = obj;
+        }
+        wg.add(obj);
+      }
+
+      // 在芯片内部为每个 RedstonePort / ItemPort 挂上清晰的 3D 实时名牌浮标
+      if (isInsideChip && typeof entry.state === 'object') {
+        if ('RedstonePort' in entry.state) {
+          const { port_id, power } = entry.state.RedstonePort;
+          const pdef = activeModuleDef?.ports.find((p) => p.id === port_id);
+          const faceTag = pdef ? `${DIR_CN_SHORT[pdef.outer_face]} · ` : '';
+          const nameTag = pdef ? pdef.name : `P${port_id}`;
+          const text = `${faceTag}${nameTag} · ${power}`;
+          const bg = power > 0 ? '#c8281e' : pdef?.dir === 'Input' ? '#246f5d' : '#354844';
+          const border = power > 0 ? '#7e140e' : pdef?.dir === 'Input' ? '#16493d' : '#1f2c29';
+          const cacheKey = `${text}|${bg}`;
+          let tex = plaqueTexCacheRef.current.get(cacheKey);
+          if (!tex) {
+            tex = makePortPlaqueTexture(text, bg, border, '#fffdf7');
+            plaqueTexCacheRef.current.set(cacheKey, tex);
+          }
+          const sp = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }),
+          );
+          sp.position.set(entry.pos[0], entry.pos[1] + 1.08, entry.pos[2]);
+          sp.scale.set(1.95, 0.52, 1);
+          sp.renderOrder = 10;
+          sp.raycast = () => {};
+          og.add(sp);
+        } else if ('ItemPort' in entry.state) {
+          const { port_id } = entry.state.ItemPort;
+          const pdef = activeModuleDef?.ports.find((p) => p.id === port_id);
+          const faceTag = pdef ? `${DIR_CN_SHORT[pdef.outer_face]} · ` : '';
+          const nameTag = pdef ? pdef.name : `ITEM${port_id}`;
+          const text = `${faceTag}${nameTag}`;
+          const cacheKey = `${text}|item`;
+          let tex = plaqueTexCacheRef.current.get(cacheKey);
+          if (!tex) {
+            tex = makePortPlaqueTexture(text, '#c97e1c', '#7d4a0c', '#fffdf7');
+            plaqueTexCacheRef.current.set(cacheKey, tex);
+          }
+          const sp = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }),
+          );
+          sp.position.set(entry.pos[0], entry.pos[1] + 1.08, entry.pos[2]);
+          sp.scale.set(1.8, 0.5, 1);
+          sp.renderOrder = 10;
+          sp.raycast = () => {};
+          og.add(sp);
+        }
+      }
     }
 
     // 2. 平滑插值中的移动活塞方块
@@ -1312,6 +2229,9 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
         selectedChipId === chip.id,
         labelTexCacheRef.current,
       );
+      if (popRecent && chip.origin.join(',') === popKey) {
+        popInBlockRef.current.obj = chipObj;
+      }
       wg.add(chipObj);
     }
 
@@ -1328,10 +2248,11 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
     // 5. 当前选中方块边框
     if (selectedPos && selectedChipId === null) {
       const box = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(1.05, 1.05, 1.05)),
-        new THREE.LineBasicMaterial({ color: '#c8281e' }),
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(1.06, 1.06, 1.06)),
+        new THREE.LineBasicMaterial({ color: '#f3b749' }),
       );
       box.position.set(selectedPos[0], selectedPos[1], selectedPos[2]);
+      box.raycast = () => {};
       og.add(box);
     }
 
@@ -1360,6 +2281,7 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
         }),
       );
       fill.position.set(cx, cy, cz);
+      fill.raycast = () => {};
       og.add(fill);
 
       const wire = new THREE.LineSegments(
@@ -1367,10 +2289,11 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
         new THREE.LineBasicMaterial({ color: '#256f5e' }),
       );
       wire.position.set(cx, cy, cz);
+      wire.raycast = () => {};
       og.add(wire);
     }
 
-    // 7. 封装引脚 3D 标点信标（在场景里直观标识每个已点选的内部接口方块）
+    // 7. 封装引脚 3D 标点信标
     if (encapStage === 'picking_ports' && encapPorts.length > 0) {
       encapPorts.forEach((port, idx) => {
         const [px, py, pz] = port.internal_pos;
@@ -1389,6 +2312,7 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
           new THREE.LineBasicMaterial({ color: isHi ? '#ffd166' : color }),
         );
         frame.position.set(px, py, pz);
+        frame.raycast = () => {};
         og.add(frame);
 
         const beacon = new THREE.Mesh(
@@ -1396,6 +2320,7 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
           new THREE.MeshBasicMaterial({ color: isHi ? '#ffd166' : color }),
         );
         beacon.position.set(px, py + 0.85, pz);
+        beacon.raycast = () => {};
         og.add(beacon);
       });
     }
@@ -1409,7 +2334,9 @@ export const SceneCanvas: React.FC<SceneCanvasProps> = ({
           ? 'cursor-cell'
           : encapStage === 'picking_ports'
             ? 'cursor-pointer'
-            : 'cursor-crosshair'
+            : mode === 'build'
+              ? 'cursor-crosshair'
+              : ''
       }`}
     />
   );

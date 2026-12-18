@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Cpu, Sparkles, X } from 'lucide-react';
+import { Cpu, X } from 'lucide-react';
 import type { Dir, ModuleSummaryView } from '../types';
+import { drawChipIcon } from '../voxelIcons';
 
 export type ChipCategory = 'custom' | 'logic' | 'timing' | 'arith' | 'logistics';
 
@@ -188,12 +189,12 @@ export const ChipLibraryDrawer: React.FC<ChipLibraryDrawerProps> = ({
   }, [sortedModules, activeTab]);
 
   return (
-    <div className="pointer-events-auto panel-card w-[min(92vw,54rem)] rounded-2xl border border-[var(--accent-copper)]/35 p-3 shadow-xl space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
+    <div className="pointer-events-auto game-panel w-[min(94vw,54rem)] rounded-2xl p-3.5 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-[var(--border-hairline)] pb-2.5">
         <div className="flex items-center gap-2">
-          <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-copper-soft)] px-2 py-0.5 text-xs font-semibold text-[var(--accent-copper)]">
+          <span className="inline-flex items-center gap-1.5 rounded-lg border-2 border-[#195345] bg-[var(--accent-copper)] px-2.5 py-0.5 text-xs font-semibold text-white shadow-[0_2px_0_var(--accent-copper-lip)]">
             <Cpu className="h-3.5 w-3.5" />
-            封装芯片库 ({modules.length})
+            芯片背包 ({modules.length})
           </span>
           <div className="flex flex-wrap gap-1 text-[11px]">
             {CATEGORY_TABS.filter((t) => t.id !== 'custom' || hasCustom).map((tab) => {
@@ -207,10 +208,10 @@ export const ChipLibraryDrawer: React.FC<ChipLibraryDrawerProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`rounded-md px-2 py-0.5 font-medium transition ${
+                  className={`rounded-lg border px-2 py-0.5 font-semibold transition ${
                     selected
-                      ? 'bg-[var(--accent-copper)] text-white'
-                      : 'bg-[var(--surface-inset)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                      ? 'border-[#195345] bg-[var(--accent-copper)] text-white'
+                      : 'border-[var(--border-hairline)] bg-[var(--surface-inset)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
                   }`}
                 >
                   {tab.label} ({count})
@@ -223,8 +224,8 @@ export const ChipLibraryDrawer: React.FC<ChipLibraryDrawerProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--surface-inset)]"
-          title="收起芯片库"
+          className="game-btn game-btn-stone rounded-lg p-1"
+          title="收起芯片背包"
         >
           <X className="h-4 w-4" />
         </button>
@@ -235,33 +236,30 @@ export const ChipLibraryDrawer: React.FC<ChipLibraryDrawerProps> = ({
           const meta = BUILTIN_CHIP_META[mod.id];
           const isCustom = !meta;
           const active = activeModuleId === mod.id;
+          const chipThumb = drawChipIcon(isCustom ? '#c97d1c' : '#246f5d');
           return (
             <button
               key={mod.id}
               type="button"
               onClick={() => onSelect(mod)}
-              className={`flex flex-col justify-between gap-1.5 rounded-xl border p-2.5 text-left transition ${
+              className={`flex flex-col justify-between gap-1.5 rounded-xl border-2 p-2.5 text-left transition ${
                 active
-                  ? 'border-[var(--accent-copper)] bg-[var(--accent-copper-soft)] ring-1 ring-[var(--accent-copper)]/40'
-                  : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] hover:border-[var(--accent-copper)]/70'
+                  ? 'border-[var(--accent-copper)] bg-[var(--accent-copper-soft)] shadow-[0_2px_0_var(--accent-copper-lip)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] shadow-[0_2px_0_var(--border-lip)] hover:border-[var(--accent-copper)]/70 active:translate-y-[1px]'
               }`}
             >
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-1">
-                  <span className="flex items-center gap-1 truncate text-xs font-semibold text-[var(--ink-primary)]">
-                    {isCustom ? (
-                      <Sparkles className="h-3 w-3 shrink-0 text-[var(--accent-amber)]" />
-                    ) : (
-                      <Cpu className="h-3 w-3 shrink-0 text-[var(--accent-copper)]" />
-                    )}
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="flex items-center gap-1.5 truncate text-xs font-semibold text-[var(--ink-primary)]">
+                    <img src={chipThumb} alt="" className="pixel-art h-6 w-6 shrink-0" />
                     <span className="truncate">{getChipShortName(mod)}</span>
                   </span>
-                  <span className="font-mono-num shrink-0 rounded bg-[var(--surface-inset)] px-1 py-0.5 text-[10px] text-[var(--ink-muted)]">
+                  <span className="font-mono-num shrink-0 rounded bg-[var(--surface-inset)] px-1 py-0.5 text-[10px] font-medium text-[var(--ink-muted)]">
                     {mod.shell_size.join('×')}
                   </span>
                 </div>
                 <p className="line-clamp-2 text-[11px] leading-snug text-[var(--ink-secondary)]">
-                  {meta?.summary ?? '用户封装的自定义 3D 红石子世界芯片'}
+                  {meta?.summary ?? '玩家封装的自定义 3D 红石子世界芯片'}
                 </p>
               </div>
 

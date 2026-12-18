@@ -1,19 +1,23 @@
 @import "tailwindcss";
 
 :root {
-  --surface-panel: #f7f4ee;
-  --surface-inset: #ece6db;
-  --surface-elevated: #fdfbf7;
-  --border-hairline: #d6cec0;
-  --border-strong: #b9ae9c;
-  --ink-primary: #221f1c;
-  --ink-secondary: #5e574e;
-  --ink-muted: #8a8277;
+  --surface-panel: #f7f2e7;
+  --surface-inset: #e9e0cf;
+  --surface-elevated: #fffcf5;
+  --border-hairline: #cabfa9;
+  --border-strong: #9f927c;
+  --border-lip: #b5a890;
+  --ink-primary: #252019;
+  --ink-secondary: #5c5245;
+  --ink-muted: #847969;
   --accent-redstone: #c8281e;
-  --accent-redstone-soft: #f9e4e2;
-  --accent-copper: #256f5e;
-  --accent-copper-soft: #dfefe9;
-  --accent-amber: #b86e18;
+  --accent-redstone-lip: #8a160f;
+  --accent-redstone-soft: #fae4e2;
+  --accent-copper: #226b5a;
+  --accent-copper-lip: #14463a;
+  --accent-copper-soft: #dcf0e8;
+  --accent-amber: #cc7d18;
+  --accent-amber-lip: #8c520a;
 }
 
 * {
@@ -29,7 +33,7 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #e8edf0;
+  background: #87c4ec;
   color: var(--ink-primary);
   font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -40,11 +44,169 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.pixel-art {
+  image-rendering: pixelated;
+}
+
+/* 体素游戏立体底座面板（取代冰冷毛玻璃白框） */
+.game-panel,
 .panel-card {
-  background: rgba(247, 244, 238, 0.94);
-  backdrop-filter: blur(10px);
-  border: 1px solid var(--border-hairline);
-  box-shadow: 0 6px 22px rgba(34, 31, 28, 0.08);
+  background: var(--surface-panel);
+  border: 2px solid var(--border-hairline);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.72),
+    0 4px 0 var(--border-lip),
+    0 10px 24px rgba(24, 34, 42, 0.16);
+}
+
+/* 可按压的立体游戏按钮 */
+.game-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-width: 2px;
+  border-style: solid;
+  font-weight: 600;
+  transition: transform 80ms ease, box-shadow 80ms ease, background-color 120ms ease;
+  cursor: pointer;
+}
+
+.game-btn:active:not(:disabled) {
+  transform: translateY(2px);
+}
+
+.game-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.game-btn-stone {
+  background: var(--surface-elevated);
+  border-color: var(--border-hairline);
+  color: var(--ink-primary);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.8),
+    0 3px 0 var(--border-lip);
+}
+
+.game-btn-stone:hover:not(:disabled) {
+  background: #fffdf9;
+  border-color: var(--border-strong);
+}
+
+.game-btn-stone:active:not(:disabled) {
+  box-shadow: 0 1px 0 var(--border-lip);
+}
+
+.game-btn-copper {
+  background: var(--accent-copper);
+  border-color: #195345;
+  color: #fffdf8;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.22),
+    0 3px 0 var(--accent-copper-lip);
+}
+
+.game-btn-copper:hover:not(:disabled) {
+  background: #287b68;
+}
+
+.game-btn-copper:active:not(:disabled) {
+  box-shadow: 0 1px 0 var(--accent-copper-lip);
+}
+
+.game-btn-ruby {
+  background: var(--accent-redstone);
+  border-color: #9e1b13;
+  color: #fffdf8;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.22),
+    0 3px 0 var(--accent-redstone-lip);
+}
+
+.game-btn-ruby:hover:not(:disabled) {
+  background: #d93227;
+}
+
+.game-btn-ruby:active:not(:disabled) {
+  box-shadow: 0 1px 0 var(--accent-redstone-lip);
+}
+
+.game-btn-gold {
+  background: #e0911f;
+  border-color: #a6650d;
+  color: #fffdf8;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.28),
+    0 3px 0 var(--accent-amber-lip);
+}
+
+.game-btn-gold:hover:not(:disabled) {
+  background: #ed9d28;
+}
+
+.game-btn-gold:active:not(:disabled) {
+  box-shadow: 0 1px 0 var(--accent-amber-lip);
+}
+
+/* Minecraft 风格底部立体热键槽 */
+.hotbar-slot {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 10px;
+  background: var(--surface-inset);
+  border: 2px solid var(--border-hairline);
+  box-shadow:
+    inset 0 2px 4px rgba(58, 46, 30, 0.14),
+    0 2px 0 rgba(255, 255, 255, 0.55);
+  transition: transform 90ms ease, border-color 120ms ease, background-color 120ms ease;
+  cursor: pointer;
+}
+
+.hotbar-slot:hover {
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+}
+
+.hotbar-slot-active {
+  background: #fff9eb;
+  border-color: #d98e1e;
+  box-shadow:
+    inset 0 0 0 1px #f4c668,
+    0 3px 0 #a3650d;
+  transform: translateY(-2px);
+}
+
+.hotbar-slot-chip {
+  background: #e2f1eb;
+  border-color: #4f9482;
+}
+
+.hotbar-slot-chip-active {
+  background: var(--accent-copper);
+  border-color: #14463a;
+  color: #fffdf8;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.22),
+    0 3px 0 #0f362c;
+  transform: translateY(-2px);
+}
+
+.keycap {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: rgba(37, 32, 25, 0.1);
+  color: var(--ink-secondary);
 }
 
 .selectable-text {
